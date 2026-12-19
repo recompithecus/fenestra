@@ -2245,6 +2245,26 @@ pub struct AtlasTextureId {
     pub kind: AtlasTextureKind,
 }
 
+impl AtlasTextureId {
+    /// Set in `index` for a texture that lives outside the atlas: one the
+    /// application rendered on the renderer's own GPU device and registered
+    /// with the renderer. See [`Window::paint_external_texture`].
+    pub const EXTERNAL: u32 = 1 << 31;
+
+    /// The id of the external texture the application registered as `id`.
+    pub const fn external(id: u32) -> Self {
+        Self {
+            index: Self::EXTERNAL | id,
+            kind: AtlasTextureKind::Polychrome,
+        }
+    }
+
+    /// Whether this id names an external texture rather than an atlas texture.
+    pub const fn is_external(&self) -> bool {
+        self.index & Self::EXTERNAL != 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 #[cfg_attr(
