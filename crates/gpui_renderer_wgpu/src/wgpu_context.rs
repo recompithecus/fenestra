@@ -312,6 +312,7 @@ impl WgpuContext {
             adapter.get_info().backend
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
+        crate::external_texture::set_shared_device(&device, &queue);
 
         Self {
             instance,
