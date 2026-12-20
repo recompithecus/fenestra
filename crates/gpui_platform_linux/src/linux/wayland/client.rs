@@ -2125,7 +2125,11 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 y,
                 ..
             } => {
-                state.serial_tracker.update(SerialKind::Touch, serial);
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::Touch,
+                    serial,
+                    Some(surface.clone()),
+                );
                 let touch_id = TouchId(id as u64);
                 // Only `Down` carries the touched surface; remember it so the
                 // follow-up Motion/Up events for this id can be routed to the
