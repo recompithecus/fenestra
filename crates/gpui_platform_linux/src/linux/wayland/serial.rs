@@ -71,7 +71,10 @@ impl SerialTracker {
     ) {
         let serial = Serial(value);
 
-        if matches!(&kind, SerialKind::KeyPress | SerialKind::MousePress) {
+        if matches!(
+            &kind,
+            SerialKind::KeyPress | SerialKind::MousePress | SerialKind::Touch
+        ) {
             self.latest_press = Some(Press {
                 serial,
                 focused_surface,
@@ -166,5 +169,13 @@ mod tests {
         serial_tracker.update(SerialKind::KeyPress, 0);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(0));
+    }
+
+    #[test]
+    fn test_selection_serial_uses_touch_without_mouse_or_key_press() {
+        let mut serial_tracker = SerialTracker::new();
+        serial_tracker.update(SerialKind::Touch, 4210);
+
+        assert_eq!(raw_selection_serial(&serial_tracker), Some(4210));
     }
 }
