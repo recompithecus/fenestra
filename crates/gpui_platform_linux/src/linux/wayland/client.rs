@@ -3469,7 +3469,7 @@ mod test_compositor;
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+    use std::{cell::Cell, fs::OpenOptions, io::Write as _, os::fd::OwnedFd};
 
     use wayland_backend::protocol::Argument;
 
@@ -3550,7 +3550,9 @@ mod tests {
         let (_surface, surface) = session.create_surface();
         let keyboard = session.created_by("get_keyboard");
         let keymap = |format: wl_keyboard::KeymapFormat, contents: &[u8]| {
-            let file = keymap_file(contents);
+            // A compositor counts the NUL at the end.
+            let contents = [contents, b"\n\0"].concat();
+            let file = keymap_file(&contents);
             let length = contents.len() as u32;
             let arguments = [
                 Argument::Uint(format.into()),
@@ -3571,7 +3573,7 @@ mod tests {
         session.send(&keyboard, "modifiers", modifiers(2));
         session.send(&keyboard, "key", [3, 0, 30, 1].map(Argument::Uint));
         // So a keyboard says that it has no keymap, and this one is broken.
-        let (_file, none) = keymap(wl_keyboard::KeymapFormat::NoKeymap, &[0]);
+        let (_file, none) = keymap(wl_keyboard::KeymapFormat::NoKeymap, b"");
         session.send(&keyboard, "keymap", none);
         session.send(&keyboard, "modifiers", modifiers(4));
         let (_file, broken) = keymap(wl_keyboard::KeymapFormat::XkbV1, b"xkb_keymap {");

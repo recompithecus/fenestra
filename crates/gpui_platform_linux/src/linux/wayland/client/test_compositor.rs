@@ -5,6 +5,7 @@
 use std::{
     any::Any,
     ffi::CString,
+    os::fd::OwnedFd,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
