@@ -3457,6 +3457,9 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 }
 
 #[cfg(test)]
+mod test_compositor;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
