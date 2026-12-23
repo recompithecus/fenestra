@@ -539,9 +539,9 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// A second touch turns the first into a two-finger gesture while the first
 /// is undecided, panning, or a touch drag that has not yet left the slop or
 /// [`PENDING_TOUCH_WINDOW`]; the touch drag is cancelled then. The midpoint
-/// of the two pans (scroll events) and their spread pinches
-/// ([`PinchEvent`]s), at the same time. Any other additional touch is
-/// ignored while one is being recognized.
+/// of the two pans (scroll events), and their spread and their turn become
+/// [`PinchEvent`]s, at the same time. Any other additional touch is ignored
+/// while one is being recognized.
 pub(crate) struct TouchGestureRecognizer {
     tuning: GestureTuning,
     state: TouchGestureState,
@@ -567,7 +567,7 @@ pub(crate) enum RecognizedTouchGesture {
     },
     TouchDrag(TouchDragEvent),
     LongPress(LongPressEvent),
-    /// One step of a two-finger pinch, at the fingers' midpoint.
+    /// One step of a two-finger pinch or turn, at the fingers' midpoint.
     Pinch(PinchEvent),
 }
 

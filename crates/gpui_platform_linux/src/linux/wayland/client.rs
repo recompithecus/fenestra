@@ -2987,6 +2987,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
                     delta: 0.0,
+                    rotation: 0.0,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Started,
                 });
@@ -3002,6 +3003,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
                     delta: zoom_delta,
+                    rotation: 0.0,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Moved,
                 });
@@ -3017,6 +3019,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
                     delta: 0.0,
+                    rotation: 0.0,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Ended,
                 });
