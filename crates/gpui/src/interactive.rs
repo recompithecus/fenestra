@@ -586,8 +586,8 @@ impl Default for ScrollDelta {
 }
 
 /// A pinch gesture event from the platform, generated when the user performs
-/// a pinch-to-zoom gesture (typically on a trackpad).
-///
+/// a pinch-to-zoom gesture (typically on a trackpad), or by GPUI when two
+/// fingers on a touch screen spread or turn.
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {
     /// The position of the pinch center on the window.
@@ -597,6 +597,13 @@ pub struct PinchEvent {
     /// Positive values indicate zooming in, negative values indicate zooming out.
     /// For example, 0.1 represents a 10% zoom increase.
     pub delta: f32,
+
+    /// How far the fingers turned since the last event, in degrees.
+    /// Positive values turn clockwise.
+    ///
+    /// Two fingers on a touch screen report it, also when they turn without
+    /// spreading: `delta` is zero then. A trackpad pinch always has zero.
+    pub rotation: f32,
 
     /// The modifiers that were held down during the pinch gesture.
     pub modifiers: Modifiers,

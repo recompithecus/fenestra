@@ -366,3 +366,124 @@ fn two_fingers_tapping_do_not_tap() {
     let lifted = recognizer.handle_event_at(&touch(B, TouchPhase::Ended, 200., 100.), at(now, 70));
     assert!(lifted.is_empty(), "{lifted:?}");
 }
+
+/// Where a finger is after it went `degrees` clockwise around (150, 100), from
+/// `reach` to the right of it.
+fn on_circle(degrees: f32, reach: f32) -> (f32, f32) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    (150. + reach * cos, 100. + reach * sin)
+}
+
+/// The fingers of [`two_fingers`] go around their midpoint in steps, one after
+/// the other as a screen reports them: A from `from` + 180 degrees and B from
+/// `from`, to `to`. Their distance goes from 100 to `spread`.
+fn turn(
+    recognizer: &mut TouchGestureRecognizer,
+    now: Instant,
+    (from, to): (f32, f32),
+    spread: f32,
+) -> Vec<RecognizedTouchGesture> {
+    let mut recognized = Vec::new();
+    for step in 1..=20 {
+        let share = step as f32 / 20.;
+        let degrees = from + (to - from) * share;
+        let reach = (100. + (spread - 100.) * share) / 2.;
+        for (id, degrees) in [(A, degrees + 180.), (B, degrees)] {
+            let (x, y) = on_circle(degrees, reach);
+            let moved = touch(id, TouchPhase::Moved, x, y);
+            recognized.extend(recognizer.handle_event_at(&moved, at(now, 30 + step * 16)));
+        }
+    }
+    recognized
+}
+
+fn turned(recognized: &[RecognizedTouchGesture]) -> f32 {
+    let steps = pinches(recognized);
+    steps.iter().map(|pinch| pinch.rotation).sum()
+}
+
+fn zoomed(recognized: &[RecognizedTouchGesture]) -> f32 {
+    let steps = pinches(recognized);
+    steps.iter().map(|pinch| 1. + pinch.delta).product()
+}
+
+#[test]
+fn turning_fingers_report_their_degrees_and_nothing_else() {
+    for degrees in [35., -35., 200.] {
+        let now = Instant::now();
+        let mut recognizer = two_fingers(now);
+        let recognized = turn(&mut recognizer, now, (0., degrees), 100.);
+        assert!((turned(&recognized) - degrees).abs() < 0.01, "{degrees}");
+        // Who does not look at the turn sees no zoom and no pan.
+        let steps = pinches(&recognized);
+        assert!(steps.iter().all(|pinch| pinch.delta == 0.), "{steps:?}");
+        assert!(scrolls(&recognized).is_empty(), "{recognized:?}");
+        assert_eq!(steps[0].phase, TouchPhase::Started);
+        assert_eq!(steps[0].rotation, 0.);
+        assert!(
+            steps[1..]
+                .iter()
+                .all(|pinch| pinch.phase == TouchPhase::Moved)
+        );
+
+        let (x, y) = on_circle(degrees, 50.);
+        let lifted = recognizer.handle_event_at(&touch(B, TouchPhase::Ended, x, y), at(now, 400));
+        let [ended] = pinches(&lifted)[..] else {
+            panic!("expected the turn to end, got {lifted:?}");
+        };
+        assert_eq!((ended.phase, ended.rotation), (TouchPhase::Ended, 0.));
+    }
+}
+
+#[test]
+fn a_turn_within_the_slop_is_silent() {
+    let now = Instant::now();
+    let mut recognizer = two_fingers(now);
+    // At 50 from the middle, 8 along the circle are 9.2 degrees.
+    let recognized = turn(&mut recognizer, now, (0., 8.), 100.);
+    assert!(recognized.is_empty(), "{recognized:?}");
+}
+
+#[test]
+fn a_pinch_that_also_turns_reports_both_in_full() {
+    let now = Instant::now();
+    let mut recognizer = two_fingers(now);
+    let recognized = turn(&mut recognizer, now, (0., 25.), 180.);
+    assert!((zoomed(&recognized) - 1.8).abs() < 1e-3);
+    assert!((turned(&recognized) - 25.).abs() < 0.01);
+    let starts = pinches(&recognized)
+        .iter()
+        .filter(|pinch| pinch.phase == TouchPhase::Started)
+        .count();
+    assert_eq!(starts, 1, "one gesture");
+}
+
+#[test]
+fn a_spread_after_a_turn_keeps_its_own_slop() {
+    let now = Instant::now();
+    let mut recognizer = two_fingers(now);
+    turn(&mut recognizer, now, (0., 90.), 100.);
+    // B is below A now. Seven further down is within the slop: no zoom yet.
+    let moved = recognizer.handle_event_at(&touch(B, TouchPhase::Moved, 150., 157.), at(now, 400));
+    assert_eq!(zoomed(&moved), 1., "{moved:?}");
+    let moved = recognizer.handle_event_at(&touch(B, TouchPhase::Moved, 150., 190.), at(now, 416));
+    assert!(
+        (zoomed(&moved) - 1.4).abs() < 1e-4,
+        "the first step carries the whole spread: {moved:?}"
+    );
+}
+
+#[test]
+fn a_finger_that_lands_again_does_not_turn_by_the_jump() {
+    let now = Instant::now();
+    let mut recognizer = two_fingers(now);
+    turn(&mut recognizer, now, (0., 40.), 100.);
+    let (x, y) = on_circle(40., 50.);
+    recognizer.handle_event_at(&touch(B, TouchPhase::Ended, x, y), at(now, 400));
+    // From the lower right to the upper right of A.
+    let landed =
+        recognizer.handle_event_at(&touch(B, TouchPhase::Started, 240., 20.), at(now, 410));
+    assert_eq!(turned(&landed), 0.);
+    let moved = recognizer.handle_event_at(&touch(B, TouchPhase::Moved, 241., 21.), at(now, 426));
+    assert_eq!(turned(&moved), 0., "{moved:?}");
+}

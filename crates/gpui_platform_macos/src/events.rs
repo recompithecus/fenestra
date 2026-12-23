@@ -262,6 +262,7 @@ pub(crate) unsafe fn platform_input_from_native(
                         window_height - px(native_event.locationInWindow().y as f32),
                     ),
                     delta: magnification,
+                    rotation: 0.0,
                     modifiers: read_modifiers(native_event),
                     phase,
                 })

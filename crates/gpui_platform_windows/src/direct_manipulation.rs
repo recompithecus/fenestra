@@ -184,6 +184,7 @@ impl DirectManipulationEventHandler {
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: 0.0,
+                        rotation: 0.0,
                         modifiers,
                         phase: TouchPhase::Ended,
                     }));
@@ -308,6 +309,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: 0.0,
+                        rotation: 0.0,
                         modifiers,
                         phase: TouchPhase::Started,
                     }));
@@ -340,6 +342,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
                     .push(PlatformInput::Pinch(PinchEvent {
                         position,
                         delta: scale_delta - 1.0,
+                        rotation: 0.0,
                         modifiers,
                         phase: TouchPhase::Moved,
                     }));
