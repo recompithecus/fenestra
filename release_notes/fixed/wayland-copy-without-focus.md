@@ -1,0 +1,1 @@
+gpui_platform_linux: On Wayland, copying to the clipboard or the primary selection works when no window has pointer or keyboard focus, as with a finger on a touch screen or after the pointer has left the window. The compositor still checks the press.
