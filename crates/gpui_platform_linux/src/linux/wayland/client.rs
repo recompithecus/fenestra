@@ -1460,12 +1460,12 @@ impl WaylandConnection {
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-        } else if let Some(focused_window) = &state.mouse_focused_window {
+        } else if let (Some(focused_window), Some(wl_pointer)) =
+            (&state.mouse_focused_window, state.wl_pointer.clone())
+        {
             // cursor-shape-v1 isn't supported, set the cursor using a surface.
-            let wl_pointer = state
-                .wl_pointer
-                .clone()
-                .expect("window is focused by pointer");
+            // A seat that was replaced has no pointer until it announces one;
+            // the pointer's next enter sets the cursor then.
             let scale = focused_window.primary_output_scale();
             state.cursor.set_icon(
                 &wl_pointer,
@@ -2263,9 +2263,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         XKB_KEYMAP_FORMAT_TEXT_V1,
                         KEYMAP_COMPILE_NO_FLAGS,
                     )
-                    .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
+                };
+                let Some(keymap) = keymap.log_err().flatten() else {
+                    log::error!("Failed to create keymap");
+                    return;
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = get_xkb_compose_state(&xkb_context);
@@ -2309,13 +2310,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let keymap_state = state.keymap_state.as_mut().unwrap();
+                // A virtual keyboard is there before its keymap is.
+                let Some(keymap_state) = state.keymap_state.as_mut() else {
+                    return;
+                };
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                state.capslock = capslock_from_xkb(keymap_state);
+                let modifiers = modifiers_from_xkb(keymap_state);
+                let capslock = capslock_from_xkb(keymap_state);
+                state.modifiers = modifiers;
+                state.capslock = capslock;
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2354,7 +2359,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
+                let Some(keymap_state) = state.keymap_state.as_ref() else {
+                    return;
+                };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
 
@@ -2690,13 +2697,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                     .set_shape(serial.as_raw(), to_shape(default_style));
                             } else {
                                 // cursor-shape-v1 isn't supported, set the cursor using a surface.
-                                let wl_pointer = state
-                                    .wl_pointer
-                                    .clone()
-                                    .expect("window is focused by pointer");
                                 let scale = window.primary_output_scale();
                                 state.cursor.set_icon(
-                                    &wl_pointer,
+                                    wl_pointer,
                                     serial.as_raw(),
                                     cursor_style_to_icon_names(default_style),
                                     scale,
@@ -3463,9 +3466,11 @@ mod test_compositor;
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
-    use super::*;
+    use wayland_backend::protocol::Argument;
+
+    use super::{test_compositor::Session, *};
 
     #[test]
     fn ascii_ranges_map_one_to_one() {
@@ -3534,6 +3539,53 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn a_keyboard_without_a_keymap_is_ignored_until_it_has_one() {
+        let mut session = Session::new(wl_seat::Capability::Keyboard);
+        let (_surface, surface) = session.create_surface();
+        let keyboard = session.created_by("get_keyboard");
+        let keymap = |format: wl_keyboard::KeymapFormat, contents: &[u8]| {
+            let file = keymap_file(contents);
+            let length = contents.len() as u32;
+            let arguments = [
+                Argument::Uint(format.into()),
+                Argument::Fd(file.as_raw_fd()),
+                Argument::Uint(length),
+            ];
+            (file, arguments)
+        };
+        // Lock is the second bit of the mask in every keymap.
+        let modifiers = |serial| [serial, 0, 0, 2, 0].map(Argument::Uint);
+
+        let enter = [
+            Argument::Uint(1),
+            Argument::Object(surface),
+            Argument::Array(Box::default()),
+        ];
+        session.send(&keyboard, "enter", enter);
+        session.send(&keyboard, "modifiers", modifiers(2));
+        session.send(&keyboard, "key", [3, 0, 30, 1].map(Argument::Uint));
+        // So a keyboard says that it has no keymap, and this one is broken.
+        let (_file, none) = keymap(wl_keyboard::KeymapFormat::NoKeymap, &[0]);
+        session.send(&keyboard, "keymap", none);
+        session.send(&keyboard, "modifiers", modifiers(4));
+        let (_file, broken) = keymap(wl_keyboard::KeymapFormat::XkbV1, b"xkb_keymap {");
+        session.send(&keyboard, "keymap", broken);
+        session.send(&keyboard, "modifiers", modifiers(5));
+        session.send(&keyboard, "repeat_info", [40, 300].map(Argument::Int));
+        session.wait_for("the last event before the keymap", |state| {
+            (state.repeat.characters_per_second == 40).then_some(())
+        });
+        assert!(!session.client.0.borrow().capslock.on);
+
+        let (_file, real) = keymap(wl_keyboard::KeymapFormat::XkbV1, TEST_KEYMAP.as_bytes());
+        session.send(&keyboard, "keymap", real);
+        session.send(&keyboard, "modifiers", modifiers(6));
+        session.wait_for("the modifiers after the keymap", |state| {
+            state.capslock.on.then_some(())
+        });
     }
 
     #[derive(Clone)]
@@ -3775,5 +3827,29 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    const TEST_KEYMAP: &str = "xkb_keymap {
+    xkb_keycodes \"gpui\" { <AC01> = 38; };
+    xkb_types \"gpui\" { };
+    xkb_compat \"gpui\" { };
+    xkb_symbols \"gpui\" { key <AC01> { [ a ] }; };
+};";
+
+    fn keymap_file(contents: &[u8]) -> OwnedFd {
+        let path = std::env::temp_dir().join(format!(
+            "gpui-wayland-keymap-{}-{}",
+            std::process::id(),
+            contents.len()
+        ));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create keymap file");
+        std::fs::remove_file(&path).expect("remove keymap file");
+        file.write_all(contents).expect("write keymap file");
+        OwnedFd::from(file)
     }
 }
