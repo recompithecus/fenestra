@@ -61,7 +61,7 @@ impl SerialTracker {
         self.update_with_focused_surface(kind, value, None);
     }
 
-    /// Like [`Self::update`], but for key and pointer presses also records the surface
+    /// Like [`Self::update`], but for key, pointer and touch presses also records the surface
     /// that had focus, which activation token requests must name alongside the serial.
     pub fn update_with_focused_surface(
         &mut self,
