@@ -18,12 +18,10 @@ use gpui::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    WindowInsets, WindowParams, WindowVisibility, px, size,
 };
-use gpui_platform_apple::{
-    main_thread_marker,
-    metal_renderer::{Context as MetalContext, MetalRenderer},
-};
+use gpui_platform_apple::main_thread_marker;
+use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
@@ -52,7 +50,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -274,7 +271,6 @@ pub(crate) struct IosWindowState {
     /// Callback for should close
     should_close_callback: CallbackSlot<Box<dyn FnMut() -> bool>>,
     /// Callback for hit test
-    hit_test_callback: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     /// Callback for close
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
     /// Callback for appearance changes
@@ -293,7 +289,7 @@ pub(crate) struct IosWindowState {
 
 impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
-    pub fn new(
+    pub(super) fn new(
         _handle: AnyWindowHandle,
         _params: WindowParams,
         platform: &Rc<IosPlatformState>,
@@ -437,7 +433,6 @@ impl IosWindow {
             resize_callback: CallbackSlot::default(),
             moved_callback: CallbackSlot::default(),
             should_close_callback: CallbackSlot::default(),
-            hit_test_callback: CallbackSlot::default(),
             close_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             insets_changed_callback: CallbackSlot::default(),
@@ -524,9 +519,9 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    pub fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
-        // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
-        // samples here would make them appear simultaneous and distort fling velocity.
+    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+        // Only the newest sample is delivered; UIKit's coalesced samples are
+        // not replayed.
         let id = touch_id(touch);
         self.handle_touch_sample(touch, id);
     }
@@ -541,6 +536,7 @@ impl IosWindowState {
             position,
             predicted_position: None,
             force: touch_force(touch),
+            timestamp: touch_sampled_at(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
@@ -712,11 +708,11 @@ impl IosWindowState {
         self.notify_insets_changed();
     }
 
-    pub fn show_keyboard(&self) {
+    fn show_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(true);
     }
 
-    pub fn hide_keyboard(&self) {
+    fn hide_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(false);
     }
 
@@ -728,7 +724,7 @@ impl IosWindowState {
     }
 
     /// Notify the window when its UIKit scene becomes active or inactive.
-    pub fn notify_active_status_change(&self, is_active: bool) {
+    pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
         self.active_status_callback
@@ -742,7 +738,7 @@ impl IosWindowState {
         }
     }
 
-    pub fn handle_layout_change(&self) {
+    fn handle_layout_change(&self) {
         let view_bounds = self.view.bounds();
         let display = IosDisplay::from_screen(self.window.screen());
         if self.display_id.replace(display.id()) != display.id() {
@@ -900,7 +896,11 @@ impl PlatformWindow for IosWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         let handler = self.input_handler.take();
-        self.text_input_view.refresh_keyboard();
+        // A draw takes the handler every frame. With none to take, nothing the
+        // reconciliation reads has changed, so don't schedule one per frame.
+        if handler.is_some() {
+            self.text_input_view.refresh_keyboard();
+        }
         handler
     }
 
@@ -991,10 +991,6 @@ impl PlatformWindow for IosWindow {
         self.should_close_callback.set(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.hit_test_callback.set(callback);
-    }
-
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.close_callback.set(callback);
     }
@@ -1003,11 +999,12 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
     }
 
@@ -1016,7 +1013,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        None
+        Some(self.renderer.lock().gpu_specs())
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {

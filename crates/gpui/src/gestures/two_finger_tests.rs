@@ -14,8 +14,7 @@ fn touch(id: TouchId, phase: TouchPhase, x: f32, y: f32) -> TouchEvent {
         id,
         phase,
         position: point(px(x), px(y)),
-        predicted_position: None,
-        force: None,
+        ..Default::default()
     }
 }
 

@@ -1,4 +1,7 @@
-use crate::{Instant, Priority, RunnableMeta, Scheduler, SessionId, Timer};
+use crate::{
+    DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
+    SystemTime, ThreadPriority, Timer,
+};
 use async_task::Runnable;
 use std::{
     any::Any,
@@ -14,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + Sync;
+
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
 /// construction time — typically the main thread for the default session, or
@@ -25,19 +30,32 @@ pub struct LocalExecutor {
     // Spawned tasks' schedule callbacks each hold an `Arc` clone of this
     // closure, so the destination it captures stays alive as long as work
     // could still land on it.
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
     not_send: PhantomData<Rc<()>>,
 }
 
 impl LocalExecutor {
+    /// Routes local tasks through the scheduler's queue for an existing session.
+    pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
+        let weak = Arc::downgrade(&scheduler);
+        Self {
+            session_id,
+            scheduler,
+            dispatch: Arc::new(move |runnable, policy| {
+                if let Some(scheduler) = weak.upgrade() {
+                    scheduler.schedule_local(session_id, runnable, policy);
+                }
+            }),
+            not_send: PhantomData,
+        }
+    }
+
     /// Constructs a local executor that runs spawned tasks by sending their
     /// runnables through `dispatch`. The `scheduler` is retained for access to
     /// clocks, timers, and other scheduler-level services.
     ///
-    /// For the common case of routing runnables through
-    /// `Scheduler::schedule_local`, callers pass a closure that does exactly
-    /// that. `spawn_dedicated_thread` instead passes a closure that sends to
-    /// the dedicated thread's channel.
+    /// Prefer [`Self::for_session`] unless the destination is custom, such as
+    /// the channel of a dedicated thread.
     pub fn new(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
@@ -46,7 +64,7 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(dispatch),
+            dispatch: Arc::new(move |runnable, _policy| dispatch(runnable)),
             not_send: PhantomData,
         }
     }
@@ -78,18 +96,24 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let schedule = self.schedule();
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
-            future,
-            schedule,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::Normal)
+        })
+    }
+
+    /// Request idle polls on this executor's queue. Custom destinations created
+    /// with [`Self::new`] deliver them as ordinary local work.
+    #[track_caller]
+    pub fn spawn_when_idle<F>(&self, timeout: Option<Duration>, future: F) -> Task<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| {
+            dispatch(runnable, LocalDispatch::WhenIdle { timeout })
+        })
     }
 
     /// Like [`Self::spawn`], but routes the task's runnables through the
@@ -165,9 +189,10 @@ impl LocalExecutor {
         }
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
@@ -189,15 +214,12 @@ impl LocalExecutor {
         Fut: Future + 'static,
         Fut::Output: Send + Sync + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
     }
 
-    fn schedule(&self) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let dispatch = self.dispatch.clone();
-        move |runnable| dispatch(runnable)
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 }
 
@@ -207,7 +229,7 @@ impl LocalExecutor {
 #[derive(Clone)]
 pub struct SendLocalExecutor {
     _scheduler: Arc<dyn Scheduler>,
-    dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    dispatch: Arc<LocalDestination>,
 }
 
 impl SendLocalExecutor {
@@ -225,9 +247,72 @@ impl SendLocalExecutor {
                 location,
                 spawned: crate::SpawnTime(Instant::now()),
             })
-            .spawn(move |_| future, move |runnable| dispatch(runnable));
+            .spawn(
+                move |_| future,
+                move |runnable| dispatch(runnable, LocalDispatch::Normal),
+            );
         runnable.schedule();
         Task(TaskState::Spawned(task))
+    }
+}
+
+/// Configures dedicated work before spawning it, like [`std::thread::Builder`].
+///
+/// Returned by [`LocalExecutor::dedicated`] and [`BackgroundExecutor::dedicated`].
+/// [`spawn`](Self::spawn) behaves like `spawn_dedicated` on those executors.
+#[must_use = "dedicated work only starts when `spawn` is called"]
+pub struct DedicatedBuilder {
+    scheduler: Arc<dyn Scheduler>,
+    options: DedicatedOptions,
+}
+
+impl DedicatedBuilder {
+    fn new(scheduler: Arc<dyn Scheduler>) -> Self {
+        Self {
+            scheduler,
+            options: DedicatedOptions::default(),
+        }
+    }
+
+    /// Names the thread the work runs on, as shown in debuggers, profilers and
+    /// crash reports. Schedulers that don't create a thread, such as
+    /// `TestScheduler`, ignore the name.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.options.name = Some(name.into());
+        self
+    }
+
+    /// Sets the scheduling priority of the dedicated thread.
+    ///
+    /// Prefer [`ThreadPriority`]. For compatibility, [`Priority::High`] and
+    /// [`Priority::Low`] map to [`ThreadPriority::UserInteractive`] and
+    /// [`ThreadPriority::Utility`], respectively.
+    pub fn priority(mut self, priority: impl Into<ThreadPriority>) -> Self {
+        self.options.priority = priority.into();
+        self
+    }
+
+    /// Starts a long-lived [`DedicatedExecutor`] with these options.
+    ///
+    /// Under `TestScheduler` the session runs on the deterministic test loop
+    /// and thread options such as name and priority are ignored.
+    #[track_caller]
+    pub fn executor(self) -> DedicatedExecutor {
+        DedicatedExecutor::from_builder(self)
+    }
+
+    /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
+    /// [`BackgroundExecutor::spawn_dedicated`].
+    #[track_caller]
+    pub fn spawn<F, Fut>(self, f: F) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + Sync + 'static,
+    {
+        self.scheduler
+            .spawn_dedicated_with(self.options, box_dedicated(f))
+            .downcast::<Fut::Output>()
     }
 }
 
@@ -277,56 +362,87 @@ impl BackgroundExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let schedule = self.schedule_with_priority(priority);
-        let location = Location::caller();
+        #[allow(deprecated)]
+        if priority == Priority::RealtimeAudio {
+            return self.spawn_realtime(future);
+        }
+        self.spawn_with_dispatch(future, move |scheduler, runnable| {
+            scheduler.schedule_background_with_priority(runnable, priority);
+        })
+    }
+
+    /// Runs synchronous work through [`Scheduler::schedule_blocking`].
+    /// Dropping the task cannot interrupt a closure that has started.
+    ///
+    /// [`TestScheduler`](crate::TestScheduler) queues the closure on its own thread by default.
+    /// A synchronous wait for another task or timer on that scheduler can deadlock.
+    /// Await dependencies first, or opt into `TestScheduler::allow_blocking_threads`
+    /// in native tests that require concurrency.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.spawn_with_dispatch(async move { work() }, |scheduler, runnable| {
+            scheduler.schedule_blocking(runnable);
+        })
+    }
+
+    #[track_caller]
+    fn spawn_with_dispatch<F>(
+        &self,
+        future: F,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let scheduler = Arc::downgrade(&self.scheduler);
+        let schedule = move |runnable| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                dispatch(scheduler.as_ref(), runnable);
+            }
+        };
         let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
+            .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
 
     /// Spawns a future on a dedicated realtime thread for audio processing.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use spawn_dedicated_with_priority(ThreadPriority::High, ...) instead"
+    )]
     #[track_caller]
     pub fn spawn_realtime<F>(&self, future: F) -> Task<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let location = Location::caller();
-        let (tx, rx) = flume::bounded::<async_task::Runnable<RunnableMeta>>(1);
-
-        self.scheduler.spawn_realtime(Box::new(move || {
-            while let Ok(runnable) = rx.recv() {
-                runnable.run();
-            }
-        }));
-
-        let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| future,
-                move |runnable| {
-                    let _ = tx.send(runnable);
-                },
-            );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        let (task, delivery) = Task::rendezvous();
+        self.spawn_dedicated_with_priority(ThreadPriority::High, move |local| async move {
+            delivery.deliver(local.spawn(future));
+        })
+        .detach();
+        task
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
         self.scheduler.clock().now()
+    }
+
+    /// Returns UTC wall-clock time, using the virtual clock in tests.
+    pub fn utc_now(&self) -> SystemTime {
+        self.scheduler.clock().utc_now()
     }
 
     pub fn scheduler(&self) -> &Arc<dyn Scheduler> {
@@ -353,22 +469,28 @@ impl BackgroundExecutor {
         Fut: Future + 'static,
         Fut::Output: Send + Sync + 'static,
     {
-        self.scheduler
-            .clone()
-            .spawn_dedicated(box_dedicated(f))
-            .downcast::<Fut::Output>()
+        self.dedicated().spawn(f)
     }
 
-    fn schedule_with_priority(
+    /// Like [`Self::spawn_dedicated`], requesting an OS scheduling priority.
+    /// The test scheduler runs the session deterministically and ignores priority.
+    #[track_caller]
+    pub fn spawn_dedicated_with_priority<F, Fut>(
         &self,
-        priority: Priority,
-    ) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let scheduler = Arc::downgrade(&self.scheduler);
-        move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_background_with_priority(runnable, priority);
-            }
-        }
+        priority: ThreadPriority,
+        f: F,
+    ) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + Sync + 'static,
+    {
+        self.dedicated().priority(priority).spawn(f)
+    }
+
+    /// Returns a builder for dedicated work, which can name the thread it runs on.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        DedicatedBuilder::new(self.scheduler.clone())
     }
 }
 
@@ -393,8 +515,13 @@ impl DedicatedExecutor {
     /// deterministic test loop; no real thread is created.
     #[track_caller]
     pub fn new(executor: &BackgroundExecutor) -> Self {
+        executor.dedicated().executor()
+    }
+
+    #[track_caller]
+    fn from_builder(builder: DedicatedBuilder) -> Self {
         let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let session = executor.spawn_dedicated(move |_executor| async move {
+        let session = builder.spawn(move |_executor| async move {
             while let Ok(runnable) = receiver.recv_async().await {
                 runnable.run();
             }
@@ -496,7 +623,10 @@ impl<T> RendezvousReceiver<T> {
     fn is_ready(&self) -> bool {
         match &*self.shared.lock() {
             RendezvousState::Delivered(task) => task.is_ready(),
-            _ => false,
+            RendezvousState::Pending(_)
+            | RendezvousState::Cancelled
+            | RendezvousState::Detached
+            | RendezvousState::Taken => false,
         }
     }
 
@@ -530,7 +660,7 @@ impl<T> Drop for RendezvousReceiver<T> {
             // `Taken`, `Detached`, and `Cancelled` record dispositions that
             // this drop must not overwrite: the receiver is also dropped as a
             // normal side effect of taking or detaching.
-            _ => {}
+            RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {}
         }
     }
 }

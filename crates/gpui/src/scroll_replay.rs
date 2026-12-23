@@ -22,8 +22,11 @@
 //! for a frame.
 
 use crate::{
-    App, Bounds, ContentMask, EntityId, Pixels, Point, Window, point,
+    App, Bounds, ContentMask, EntityId, Pixels, Point, Window,
+    geometry::PrecisePixels,
+    point,
     scene::{RegionMove, SceneRegion},
+    window::frame_records::FrameRecordId,
 };
 use smallvec::SmallVec;
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
@@ -39,7 +42,7 @@ const UNBOUNDED_EXTENT: Pixels = Pixels(16_384.);
 #[derive(Clone)]
 struct Scroller {
     /// The view's scroll offset.
-    offset: Rc<RefCell<Point<Pixels>>>,
+    offset: Rc<RefCell<Point<PrecisePixels>>>,
     /// The offset the content was painted at.
     painted: Point<Pixels>,
     /// The view's own clip.
@@ -54,7 +57,7 @@ impl Scroller {
     /// whole device pixels: none when the band does not cover the view
     /// there.
     fn delta(&self, scale_factor: f32) -> Option<Point<Pixels>> {
-        let offset = *self.offset.borrow();
+        let offset = self.offset.borrow().map(Pixels::from);
         let device = |delta: Pixels| {
             let delta = Pixels(f32::from(delta) * scale_factor).round();
             Pixels(f32::from(delta) / scale_factor)
@@ -86,12 +89,10 @@ pub(crate) struct ScrollRegion {
     /// How far it is shown moved from where it was painted.
     shown: Point<Pixels>,
     /// Where it shows: within each of its views.
-    clip: ContentMask<Pixels>,
-    /// The hitboxes its content inserted, clipped, in the frame's hitboxes.
-    hitboxes: Range<usize>,
-    /// The same, unclipped, in the frame's region hitboxes.
+    pub(crate) clip: ContentMask<Pixels>,
+    /// The unclipped hitboxes its content inserted, in the frame's region hitboxes.
     hitbox_store: Range<usize>,
-    scene: Option<SceneRegion>,
+    pub(crate) scene: Option<SceneRegion>,
     /// Whether its painting began.
     painting: bool,
     movable: bool,
@@ -114,14 +115,14 @@ impl ScrollRegion {
         Some((delta, clip?))
     }
 
-    fn moves_with(&self, offset: &Rc<RefCell<Point<Pixels>>>) -> bool {
+    fn moves_with(&self, offset: &Rc<RefCell<Point<PrecisePixels>>>) -> bool {
         self.scrollers
             .iter()
             .any(|scroller| Rc::ptr_eq(&scroller.offset, offset))
     }
 
     /// Whether `offset` is the innermost view it moves with.
-    fn content_of(&self, offset: &Rc<RefCell<Point<Pixels>>>) -> bool {
+    fn content_of(&self, offset: &Rc<RefCell<Point<PrecisePixels>>>) -> bool {
         self.scrollers
             .last()
             .is_some_and(|scroller| Rc::ptr_eq(&scroller.offset, offset))
@@ -132,8 +133,14 @@ impl ScrollRegion {
     }
 }
 
-/// Unclipped hitbox bounds and mask, as inserted.
-pub(crate) type RegionHitbox = (Bounds<Pixels>, ContentMask<Pixels>);
+/// A hitbox inside a scroll region: its location in [`FrameRecords`] and its
+/// unclipped bounds and mask as inserted.
+pub(crate) struct RegionHitbox {
+    record: FrameRecordId,
+    index: usize,
+    bounds: Bounds<Pixels>,
+    mask: ContentMask<Pixels>,
+}
 
 impl Window {
     /// Prepaints a replaying scroll view's children in `f`, scrolled to
@@ -141,7 +148,7 @@ impl Window {
     /// `None`). Inside another such view, it splits that one's content.
     pub(crate) fn prepaint_scroll_region<R>(
         &mut self,
-        offset: &Rc<RefCell<Point<Pixels>>>,
+        offset: &Rc<RefCell<Point<PrecisePixels>>>,
         painted: Point<Pixels>,
         band: Option<(Pixels, Pixels)>,
         f: impl FnOnce(&mut Self) -> R,
@@ -151,7 +158,7 @@ impl Window {
         let mut scrollers = match outer {
             Some(outer) => {
                 self.end_scroll_segment(outer);
-                self.next_frame.scroll_regions[outer].scrollers.clone()
+                self.rendered_frame.scroll_regions[outer].scrollers.clone()
             }
             None => SmallVec::new(),
         };
@@ -180,15 +187,13 @@ impl Window {
             .map(|scroller| scroller.clip)
             .reduce(|clip, view| clip.intersect(&view))
             .unwrap_or_default();
-        let hitboxes = self.next_frame.hitboxes.len();
-        let hitbox_store = self.next_frame.region_hitboxes.len();
-        self.recording_region = Some(self.next_frame.scroll_regions.len());
-        self.next_frame.scroll_regions.push(ScrollRegion {
+        let hitbox_store = self.rendered_frame.region_hitboxes.len();
+        self.recording_region = Some(self.rendered_frame.scroll_regions.len());
+        self.rendered_frame.scroll_regions.push(ScrollRegion {
             scrollers,
             view: self.current_view(),
             shown: Point::default(),
             clip,
-            hitboxes: hitboxes..hitboxes,
             hitbox_store: hitbox_store..hitbox_store,
             scene: None,
             painting: false,
@@ -197,30 +202,26 @@ impl Window {
     }
 
     fn end_scroll_segment(&mut self, index: usize) {
-        let hitboxes = self.next_frame.hitboxes.len();
-        let hitbox_store = self.next_frame.region_hitboxes.len();
-        let region = &mut self.next_frame.scroll_regions[index];
-        region.hitboxes.end = hitboxes;
+        let hitbox_store = self.rendered_frame.region_hitboxes.len();
+        let region = &mut self.rendered_frame.scroll_regions[index];
         region.hitbox_store.end = hitbox_store;
-        if region.hitboxes.len() != region.hitbox_store.len() {
-            region.movable = false;
-        }
     }
 
     /// Paints the children of the scroll view `offset` belongs to in `f`:
     /// into its segments, when its prepaint recorded them.
     pub(crate) fn paint_scroll_region(
         &mut self,
-        offset: &Rc<RefCell<Point<Pixels>>>,
+        offset: &Rc<RefCell<Point<PrecisePixels>>>,
         f: impl FnOnce(&mut Self),
     ) {
         let outer = self.painting_region;
         let first = self
-            .next_frame
+            .rendered_frame
             .scroll_regions
             .iter()
             .position(|region| !region.painting && region.content_of(offset));
-        let Some(first) = first.filter(|_| outer.is_some() || !self.next_frame.scene.in_region())
+        let Some(first) =
+            first.filter(|_| outer.is_some() || !self.rendered_frame.scene.in_region())
         else {
             return f(self);
         };
@@ -228,7 +229,7 @@ impl Window {
             self.end_scene_segment(outer);
         }
         let (clip, band) = {
-            let scroller = self.next_frame.scroll_regions[first]
+            let scroller = self.rendered_frame.scroll_regions[first]
                 .scrollers
                 .last()
                 .expect("a segment moves with its view");
@@ -242,7 +243,7 @@ impl Window {
         if let Some(outer) = outer {
             // The outer view's content after this one.
             let next = {
-                let regions = &self.next_frame.scroll_regions;
+                let regions = &self.rendered_frame.scroll_regions;
                 let level = regions[outer].scrollers.len();
                 let outer_offset = &regions[outer].scrollers[level - 1].offset;
                 regions.iter().position(|region| {
@@ -259,23 +260,38 @@ impl Window {
 
     fn begin_scene_segment(&mut self, index: usize) {
         let scale_factor = self.scale_factor();
-        let region = &mut self.next_frame.scroll_regions[index];
+        let region = &mut self.rendered_frame.scroll_regions[index];
         region.painting = true;
         let clip = region.clip.scale(scale_factor);
-        self.next_frame.scene.begin_region(clip);
+        if self.rendered_frame.records.is_at_root() {
+            self.rendered_frame.scene.begin_region(clip);
+        } else {
+            let generation = self.rendered_frame.records.generation();
+            self.rendered_frame
+                .records
+                .push_scroll_region_marker(generation, index, true);
+        }
         self.painting_region = Some(index);
     }
 
     fn end_scene_segment(&mut self, index: usize) {
         self.painting_region = None;
-        self.next_frame.scroll_regions[index].scene = self.next_frame.scene.end_region();
+        if self.rendered_frame.records.is_at_root() {
+            self.rendered_frame.scroll_regions[index].scene =
+                self.rendered_frame.scene.end_region();
+        } else {
+            let generation = self.rendered_frame.records.generation();
+            self.rendered_frame
+                .records
+                .push_scroll_region_marker(generation, index, false);
+        }
     }
 
     /// Notes that what is being prepainted can't be moved later, when a
     /// region is being recorded.
     pub(crate) fn pin_scroll_region(&mut self) {
         if let Some(index) = self.recording_region {
-            self.next_frame.scroll_regions[index].movable = false;
+            self.rendered_frame.scroll_regions[index].movable = false;
         }
     }
 
@@ -283,20 +299,30 @@ impl Window {
     /// to the region being recorded, if any, which keeps them unclipped.
     pub(crate) fn region_hitbox_mask(
         &mut self,
+        record: FrameRecordId,
+        hitbox_index: usize,
         bounds: Bounds<Pixels>,
         mask: ContentMask<Pixels>,
     ) -> ContentMask<Pixels> {
         let Some(index) = self.recording_region else {
             return mask;
         };
-        self.next_frame.region_hitboxes.push((bounds, mask));
-        mask.intersect(&self.next_frame.scroll_regions[index].clip)
+        self.rendered_frame.region_hitboxes.push(RegionHitbox {
+            record,
+            index: hitbox_index,
+            bounds,
+            mask,
+        });
+        mask.intersect(&self.rendered_frame.scroll_regions[index].clip)
     }
 
     /// Asks for the scroll view `offset` belongs to, which just moved, to
     /// be shown moved in the next frame instead of drawn. False when it
     /// can't be, and its view has to render.
-    pub(crate) fn request_scroll_replay(&mut self, offset: &Rc<RefCell<Point<Pixels>>>) -> bool {
+    pub(crate) fn request_scroll_replay(
+        &mut self,
+        offset: &Rc<RefCell<Point<PrecisePixels>>>,
+    ) -> bool {
         let scale_factor = self.scale_factor();
         let mut regions = self
             .rendered_frame
@@ -308,7 +334,11 @@ impl Window {
             && regions.all(|region| region.replayable() && region.moved(scale_factor).is_some());
         if replayable && self.invalidator.not_drawing() {
             self.scroll_replay_pending = true;
-            self.invalidator.set_dirty(true);
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
             return true;
         }
         false
@@ -348,15 +378,14 @@ impl Window {
         for (index, delta, clip, scene) in moves {
             let region = &mut frame.scroll_regions[index];
             region.shown = delta;
-            for (hitbox, &(bounds, mask)) in frame.hitboxes[region.hitboxes.clone()]
-                .iter_mut()
-                .zip(&frame.region_hitboxes[region.hitbox_store.clone()])
-            {
-                hitbox.bounds = moved(bounds, delta);
-                hitbox.content_mask = ContentMask {
-                    bounds: moved(mask.bounds, delta),
+            for rh in &frame.region_hitboxes[region.hitbox_store.clone()] {
+                if let Some(hitbox) = frame.records.hitbox_mut(rh.record, rh.index) {
+                    hitbox.bounds = moved(rh.bounds, delta);
+                    hitbox.content_mask = ContentMask {
+                        bounds: moved(rh.mask.bounds, delta),
+                    }
+                    .intersect(&clip);
                 }
-                .intersect(&clip);
             }
             scene_moves.push(RegionMove {
                 region: scene,
@@ -409,7 +438,11 @@ impl Window {
             cx.update(|window, _| {
                 window.scroll_settle = None;
                 if window.scroll_replayed {
-                    window.invalidator.set_dirty(true);
+                    window.invalidator.set_dirty(
+                        true,
+                        #[cfg(feature = "profiler")]
+                        || window.window_profiler.now(),
+                    );
                 }
             })
             .ok();
