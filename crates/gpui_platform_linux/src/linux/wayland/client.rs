@@ -713,8 +713,14 @@ impl WaylandClientStatePtr {
         }
     }
 
-    pub(super) fn get_serial(&self, kind: SerialKind) -> Serial {
-        self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
+    /// See [`SerialTracker::press_serial`].
+    pub(super) fn press_serial(&self) -> Option<Serial> {
+        self.0.upgrade()?.borrow().serial_tracker.press_serial()
+    }
+
+    /// See [`SerialTracker::grab_serial`].
+    pub(super) fn grab_serial(&self) -> Option<Serial> {
+        self.0.upgrade()?.borrow().serial_tracker.grab_serial()
     }
 
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
@@ -1396,15 +1402,12 @@ impl WaylandConnection {
                 // A popup grab must reference a press event or the compositor declines it and
                 // immediately dismisses the popup, so use the most recent press serial, or no
                 // grab before any press.
-                let popup_grab = options.grab.then(|| {
-                    let serial = state
-                        .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
-                });
-                (Some(parent), popup_grab.flatten())
+                let popup_grab = state
+                    .serial_tracker
+                    .press_serial()
+                    .filter(|_| options.grab)
+                    .map(|serial| (serial.as_raw(), state.wl_seat.clone()));
+                (Some(parent), popup_grab)
             }
             _ => (state.keyboard_focused_window.clone(), None),
         };

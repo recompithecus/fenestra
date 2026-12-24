@@ -1,0 +1,1 @@
+gpui_platform_linux: On Wayland, a popup that takes a grab, the window menu, and moving and resizing a window work with a finger on a touch screen. They named the last press of a mouse button, also when a finger asked for them.
