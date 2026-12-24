@@ -1294,9 +1294,9 @@ impl WaylandConnection {
             .log_err();
 
         client.register_source(
-            handle.insert_source(WaylandSource::new(conn, event_queue), {
+            handle.insert_source(WaylandSource::new(conn.clone(), event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| super::connection::dispatch_pending(&conn, queue, &mut client)
             }),
             "failed to register Wayland connection source",
         )?;

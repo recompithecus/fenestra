@@ -1,5 +1,6 @@
 mod client;
 mod clipboard;
+mod connection;
 mod cursor;
 mod denial_insets;
 mod display;
