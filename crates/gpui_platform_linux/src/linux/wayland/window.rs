@@ -39,7 +39,6 @@ use crate::linux::wayland::{
         denial_system_insets_v1,
     },
     display::WaylandDisplay,
-    serial::SerialKind,
 };
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
@@ -2299,8 +2298,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let Some(toplevel) = state.surface_state.toplevel()
+            && let Some(serial) = state.client.press_serial()
+        {
             toplevel.show_window_menu(
                 &state.globals.seat,
                 serial.as_raw(),
@@ -2312,8 +2312,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let Some(toplevel) = state.surface_state.toplevel()
+            && let Some(serial) = state.client.grab_serial()
+        {
             toplevel._move(&state.globals.seat, serial.as_raw());
         }
     }
@@ -2329,12 +2330,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel.resize(
-                &state.globals.seat,
-                state.client.get_serial(SerialKind::MousePress).as_raw(),
-                edge.to_xdg(),
-            )
+        if let Some(toplevel) = state.surface_state.toplevel()
+            && let Some(serial) = state.client.grab_serial()
+        {
+            toplevel.resize(&state.globals.seat, serial.as_raw(), edge.to_xdg());
         }
     }
 

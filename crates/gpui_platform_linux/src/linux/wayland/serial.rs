@@ -47,6 +47,8 @@ struct Press {
 pub(crate) struct SerialTracker {
     serials: FxHashMap<SerialKind, Serial>,
     latest_press: Option<Press>,
+    /// The latest press of a button or a finger.
+    latest_grab: Option<Serial>,
 }
 
 impl SerialTracker {
@@ -54,6 +56,7 @@ impl SerialTracker {
         Self {
             serials: FxHashMap::default(),
             latest_press: None,
+            latest_grab: None,
         }
     }
 
@@ -80,6 +83,9 @@ impl SerialTracker {
                 focused_surface,
             });
         }
+        if matches!(&kind, SerialKind::MousePress | SerialKind::Touch) {
+            self.latest_grab = Some(serial);
+        }
 
         self.serials.insert(kind, serial);
     }
@@ -91,10 +97,23 @@ impl SerialTracker {
         self.serials.get(&kind).copied().unwrap_or(Serial(0))
     }
 
-    pub fn selection_serial(&self) -> Option<SelectionSerial> {
-        self.latest_press
-            .as_ref()
-            .map(|press| SelectionSerial(press.serial))
+    /// Returns the latest press of any kind: a key, a button or a finger.
+    ///
+    /// For a request that a user must have asked for, such as a menu.
+    pub(super) fn press_serial(&self) -> Option<Serial> {
+        self.latest_press.as_ref().map(|press| press.serial)
+    }
+
+    /// Returns the latest press of a button or a finger.
+    ///
+    /// For a request that goes on with the pointer or the finger, such as moving
+    /// a window. A key pressed meanwhile holds nothing, so it does not count.
+    pub(super) fn grab_serial(&self) -> Option<Serial> {
+        self.latest_grab
+    }
+
+    pub(super) fn selection_serial(&self) -> Option<SelectionSerial> {
+        self.press_serial().map(SelectionSerial)
     }
 
     /// Returns the latest press if a still-alive surface had focus when it arrived.
@@ -177,5 +196,36 @@ mod tests {
         serial_tracker.update(SerialKind::Touch, 4210);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(4210));
+    }
+
+    #[test]
+    fn test_press_and_grab_serials_use_the_latest_of_button_and_touch() {
+        let mut serial_tracker = SerialTracker::new();
+        assert_eq!(serial_tracker.press_serial(), None);
+        assert_eq!(serial_tracker.grab_serial(), None);
+
+        // The newest counts, also when its number is lower after a rollover.
+        for (kind, value) in [
+            (SerialKind::Touch, 0xffff_fff0),
+            (SerialKind::MousePress, 0x0000_0010),
+            (SerialKind::Touch, 0x0000_0011),
+        ] {
+            serial_tracker.update(kind, value);
+            assert_eq!(serial_tracker.press_serial(), Some(Serial(value)));
+            assert_eq!(serial_tracker.grab_serial(), Some(Serial(value)));
+        }
+    }
+
+    #[test]
+    fn test_grab_serial_keeps_the_held_press_while_a_key_is_pressed() {
+        let mut serial_tracker = SerialTracker::new();
+        serial_tracker.update(SerialKind::KeyPress, 3786);
+        assert_eq!(serial_tracker.grab_serial(), None);
+
+        serial_tracker.update(SerialKind::MousePress, 3787);
+        serial_tracker.update(SerialKind::KeyPress, 3788);
+        serial_tracker.update(SerialKind::MouseEnter, 3789);
+        assert_eq!(serial_tracker.grab_serial(), Some(Serial(3787)));
+        assert_eq!(serial_tracker.press_serial(), Some(Serial(3788)));
     }
 }
