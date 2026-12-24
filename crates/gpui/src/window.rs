@@ -1604,6 +1604,8 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// Where the pinch in progress began.
+    pinch_position: Option<Point<Pixels>>,
     /// Whether the scroll containers under a fling step moved their content,
     /// `None` until one of them reports.
     fling_step_moved: Option<bool>,
@@ -2896,6 +2898,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            pinch_position: None,
             fling_step_moved: None,
             touch_prediction_enabled: true,
             long_press_timer: None,
@@ -7165,6 +7168,14 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        if let Some(pinch) = self.touch_gestures.offer_pinch(&event) {
+            self.dispatch_recognized_touch_gesture(pinch, cx);
+            if self.touch_gestures.is_pinching() {
+                self.long_press_timer.take();
+                self.long_press_capture = None;
+                return;
+            }
+        }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -7180,6 +7191,11 @@ impl Window {
         for gesture in recognized_gestures {
             tapped |= matches!(gesture, RecognizedTouchGesture::Tap { .. });
             self.dispatch_recognized_touch_gesture(gesture, cx);
+        }
+        if let Some(finger) = self.touch_gestures.lingering()
+            && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(finger)
+        {
+            self.dispatch_recognized_touch_gesture(touch_drag, cx);
         }
         if event.phase == crate::TouchPhase::Started {
             self.schedule_long_press_timer(cx);
@@ -7224,6 +7240,25 @@ impl Window {
                 if started {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
+                }
+            }
+            RecognizedTouchGesture::Pinch(pinch) => {
+                let started = pinch.phase == crate::TouchPhase::Started;
+                // The fingers may leave the element that they began on.
+                self.mouse_position = if started {
+                    pinch.position
+                } else {
+                    self.pinch_position.unwrap_or(pinch.position)
+                };
+                cx.propagate_event = true;
+                self.default_prevented = false;
+                self.dispatch_mouse_event(&pinch, cx);
+                if started {
+                    let claimed = self.default_prevented;
+                    self.pinch_position = claimed.then_some(pinch.position);
+                    if let Some(over) = self.touch_gestures.resolve_pinch(claimed) {
+                        self.dispatch_recognized_touch_gesture(over, cx);
+                    }
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
@@ -11172,6 +11207,55 @@ mod tests {
                 (TouchPhase::Ended, px(40.)),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn two_fingers_pinch_only_what_claims_them(cx: &mut TestAppContext) {
+        for claims in [true, false] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.add_window({
+                let events = events.clone();
+                move |_, _| PinchTarget { events, claims }
+            });
+            let (one, two) = (TouchId(1), TouchId(2));
+            dispatch_touch(window, cx, one, TouchPhase::Started, 20.);
+            dispatch_touch(window, cx, two, TouchPhase::Started, 60.);
+            // Far outside of the element: the pinch stays with it.
+            dispatch_touch(window, cx, two, TouchPhase::Moved, 100.);
+            dispatch_touch(window, cx, two, TouchPhase::Moved, 500.);
+            dispatch_touch(window, cx, two, TouchPhase::Ended, 500.);
+            dispatch_touch(window, cx, one, TouchPhase::Ended, 20.);
+            let expected: &[&str] = if claims {
+                &["Started 0", "Moved 1", "Moved 5", "Ended 0"]
+            } else {
+                &["Started 0", "click"]
+            };
+            assert_eq!(events.borrow().as_slice(), expected);
+        }
+    }
+
+    struct PinchTarget {
+        events: Rc<RefCell<Vec<String>>>,
+        claims: bool,
+    }
+
+    impl Render for PinchTarget {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let (events, clicks) = (self.events.clone(), self.events.clone());
+            let claims = self.claims;
+            div()
+                .id("target")
+                .w(px(100.))
+                .h(px(50.))
+                .on_click(move |_, _, _| clicks.borrow_mut().push("click".into()))
+                .on_pinch(move |event, window, _| {
+                    let event = format!("{:?} {:.0}", event.phase, event.delta);
+                    if claims && event.starts_with("Started") {
+                        window.prevent_default();
+                    }
+                    events.borrow_mut().push(event);
+                })
+        }
     }
 
     #[gpui::test]

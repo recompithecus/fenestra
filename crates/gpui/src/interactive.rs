@@ -585,9 +585,14 @@ impl Default for ScrollDelta {
     }
 }
 
-/// A pinch gesture event from the platform, generated when the user performs
-/// a pinch-to-zoom gesture (typically on a trackpad).
+/// A pinch gesture event, generated when the user performs a pinch-to-zoom
+/// gesture on a trackpad, or with two fingers on a touch screen.
 ///
+/// On a touch screen the pinch is offered to the element between the fingers
+/// with [`TouchPhase::Started`] when the second finger lands. Call
+/// [`Window::prevent_default`](crate::Window::prevent_default) then to claim
+/// both fingers. Without a claim no more events follow, and the first finger
+/// goes on with its tap, scroll or drag.
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {
     /// The position of the pinch center on the window.

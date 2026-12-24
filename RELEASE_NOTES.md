@@ -43,6 +43,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
+- gpui: Two fingers on a touch screen pinch. The second finger is offered as a `PinchEvent` with `TouchPhase::Started`; a listener of `on_pinch` that calls `Window::prevent_default` then gets both fingers. Without a claim touches behave as before.
 
 ### Changed
 
