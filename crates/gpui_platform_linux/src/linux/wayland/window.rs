@@ -100,8 +100,54 @@ impl rwh::HasDisplayHandle for RawWindow {
     }
 }
 
-fn layer_shell_protocol_size(size: Size<Pixels>) -> Size<u32> {
-    size.map(|dimension| f32::from(dimension) as u32)
+/// The size a layer surface asks for. A side of 0 leaves it to the compositor,
+/// which layer-shell allows only between two anchored edges: any other side of
+/// 0 is a protocol error, and the compositor ends the connection.
+fn layer_shell_protocol_size(wanted: Size<Pixels>, anchor: Anchor) -> Size<u32> {
+    let side = |length: Pixels, edges: Anchor| {
+        let length = f32::from(length) as u32;
+        if anchor.contains(edges) {
+            length
+        } else {
+            length.max(1)
+        }
+    };
+    size(
+        side(wanted.width, Anchor::LEFT | Anchor::RIGHT),
+        side(wanted.height, Anchor::TOP | Anchor::BOTTOM),
+    )
+}
+
+#[cfg(test)]
+mod layer_shell_size_tests {
+    use super::layer_shell_protocol_size;
+    use gpui::layer_shell::Anchor;
+    use gpui::{px, size};
+
+    #[test]
+    fn only_a_side_between_two_anchored_edges_is_left_to_the_compositor() {
+        let sheet = Anchor::LEFT | Anchor::RIGHT;
+        assert_eq!(
+            layer_shell_protocol_size(size(px(0.), px(0.62)), sheet),
+            size(0, 1)
+        );
+        assert_eq!(
+            layer_shell_protocol_size(size(px(0.), px(-40.)), sheet | Anchor::BOTTOM),
+            size(0, 1)
+        );
+        assert_eq!(
+            layer_shell_protocol_size(size(px(0.), px(0.)), sheet | Anchor::TOP | Anchor::BOTTOM),
+            size(0, 0)
+        );
+        assert_eq!(
+            layer_shell_protocol_size(size(px(0.), px(0.)), Anchor::empty()),
+            size(1, 1)
+        );
+        assert_eq!(
+            layer_shell_protocol_size(size(px(2960.), px(1848.)), sheet),
+            size(2960, 1848)
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -202,7 +248,7 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let requested_size = layer_shell_protocol_size(params.bounds.size);
+            let requested_size = layer_shell_protocol_size(params.bounds.size, options.anchor);
             layer_surface.set_size(requested_size.width, requested_size.height);
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
@@ -1905,8 +1951,12 @@ impl PlatformWindow for WaylandWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.borrow();
 
-        if let Some(layer_surface) = state.surface_state.layer_surface() {
-            let size = layer_shell_protocol_size(size);
+        if let WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
+            layer_surface,
+            anchor,
+        }) = &state.surface_state
+        {
+            let size = layer_shell_protocol_size(size, *anchor);
             layer_surface.set_size(size.width, size.height);
             // Wait for configure before changing the drawable size.
             state.surface.commit();
