@@ -7096,6 +7096,11 @@ impl Window {
                 cx.propagate();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
+            RecognizedTouchGesture::Pinch(pinch) => {
+                self.mouse_position = pinch.position;
+                cx.propagate();
+                self.dispatch_mouse_event(&pinch, cx);
+            }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
                 cx.propagate();
@@ -9264,7 +9269,7 @@ mod tests {
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        PinchEvent, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels, ScrollEvent,
         StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
         TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
@@ -11720,6 +11725,86 @@ mod tests {
                 },
             )
         }
+    }
+
+    /// Draws with a claimed touch drag, pans on scroll and zooms on pinch, as
+    /// a drawing canvas does, and logs what it gets.
+    struct DrawingCanvas {
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for DrawingCanvas {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let log = self.log.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let (drag, scroll, pinch) = (log.clone(), log.clone(), log);
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble {
+                            drag.borrow_mut().push(format!("drag {:?}", event.phase));
+                            if event.phase == TouchPhase::Started {
+                                window.prevent_default();
+                            }
+                        }
+                    });
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, _, _| {
+                        if phase == DispatchPhase::Bubble {
+                            let delta = event.delta.pixel_delta(px(16.));
+                            scroll.borrow_mut().push(format!(
+                                "scroll {:?} {} {}",
+                                event.touch_phase,
+                                f32::from(delta.x),
+                                f32::from(delta.y)
+                            ));
+                        }
+                    });
+                    window.on_mouse_event(move |event: &PinchEvent, phase, _, _| {
+                        if phase == DispatchPhase::Bubble {
+                            pinch.borrow_mut().push(format!(
+                                "pinch {:?} {:.2} at {}",
+                                event.phase,
+                                event.delta,
+                                f32::from(event.position.x)
+                            ));
+                        }
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn a_second_finger_cancels_a_young_drawing_drag_and_pans_and_pinches(cx: &mut TestAppContext) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let log = log.clone();
+            move |_, _| DrawingCanvas { log }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 12.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 110.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Moved, 150.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 150.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 12.);
+
+        assert_eq!(
+            log.borrow().as_slice(),
+            [
+                "drag Started",
+                "drag Moved",
+                "drag Cancelled",
+                "scroll Started 20 0",
+                "pinch Started 0.00 at 81",
+                "pinch Moved 0.41 at 81",
+                "pinch Ended 0.00 at 81",
+                "scroll Ended 0 0",
+            ]
+        );
     }
 
     #[gpui::test]
