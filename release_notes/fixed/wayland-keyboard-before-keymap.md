@@ -1,0 +1,1 @@
+gpui_platform_linux: On Wayland, modifiers or keys from a keyboard that has no keymap yet no longer panic, and neither does a keymap that does not compile. On-screen and other virtual keyboards can send both.
