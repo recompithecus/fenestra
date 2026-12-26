@@ -73,10 +73,27 @@ fn touch_distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
     dx.hypot(dy)
 }
 
-fn pinch_event(position: Point<Pixels>, delta: f32, phase: TouchPhase) -> PinchEvent {
+/// Where `b` lies from `a`, in degrees clockwise from the right.
+fn direction(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let way = b - a;
+    f32::from(way.y).atan2(f32::from(way.x)).to_degrees()
+}
+
+/// The turn from one direction to another the short way round, in degrees.
+fn shortest_turn(from: f32, to: f32) -> f32 {
+    (to - from + 180.).rem_euclid(360.) - 180.
+}
+
+fn pinch_event(
+    position: Point<Pixels>,
+    delta: f32,
+    rotation: f32,
+    phase: TouchPhase,
+) -> PinchEvent {
     PinchEvent {
         position,
         delta,
+        rotation,
         modifiers: Modifiers::default(),
         phase,
     }
@@ -671,6 +688,7 @@ impl TouchGestureRecognizer {
                             recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                                 midpoint(first.1, second.1),
                                 0.0,
+                                0.0,
                                 TouchPhase::Started,
                             )));
                             self.state = TouchGestureState::Pinching {
@@ -695,6 +713,7 @@ impl TouchGestureRecognizer {
                             recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                                 midpoint(first.1, second.1),
                                 0.0,
+                                0.0,
                                 TouchPhase::Started,
                             )));
                             self.state = TouchGestureState::Pinching {
@@ -716,6 +735,7 @@ impl TouchGestureRecognizer {
                             recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                                 midpoint(first.1, second.1),
                                 0.0,
+                                0.0,
                                 TouchPhase::Started,
                             )));
                             self.state = TouchGestureState::Pinching {
@@ -731,6 +751,7 @@ impl TouchGestureRecognizer {
                             let span = touch_distance(first.1, second.1).max(MIN_PINCH_SPAN);
                             recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                                 midpoint(first.1, second.1),
+                                0.0,
                                 0.0,
                                 TouchPhase::Started,
                             )));
@@ -916,6 +937,7 @@ impl TouchGestureRecognizer {
                     mut second,
                     mut last_span,
                 } if first.0 == event.id || second.0 == event.id => {
+                    let before = (first.1, second.1);
                     if first.0 == event.id {
                         first.1 = event.position;
                     } else {
@@ -929,9 +951,17 @@ impl TouchGestureRecognizer {
                     } else {
                         0.0
                     };
+                    // Fingers this close have no direction to speak of.
+                    let apart = touch_distance(before.0, before.1).min(new_span) >= MIN_PINCH_SPAN;
+                    let rotation = if apart {
+                        shortest_turn(direction(before.0, before.1), direction(first.1, second.1))
+                    } else {
+                        0.0
+                    };
                     recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                         midpoint(first.1, second.1),
                         delta,
+                        rotation,
                         TouchPhase::Moved,
                     )));
                     self.state = TouchGestureState::Pinching {
@@ -1064,6 +1094,7 @@ impl TouchGestureRecognizer {
                     recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                         midpoint(lifted_pos, remaining.1),
                         0.0,
+                        0.0,
                         TouchPhase::Ended,
                     )));
                     self.last_resolved_at = Some(now);
@@ -1117,6 +1148,7 @@ impl TouchGestureRecognizer {
                 {
                     recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
                         midpoint(first.1, second.1),
+                        0.0,
                         0.0,
                         TouchPhase::Cancelled,
                     )));
@@ -3160,6 +3192,56 @@ mod tests {
                     true,
                 )
                 .is_empty()
+        );
+    }
+
+    /// The turn of each pinch event as the second finger goes through
+    /// `points`, the first at 100, 100 and the second from 200, 100.
+    fn turns(points: &[(f32, f32)]) -> Vec<f32> {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        for (id, x) in [(1, 100.), (2, 200.)] {
+            recognizer.handle_event_at_with_pinch(
+                &touch_event(TouchId(id), TouchPhase::Started, x, 100.),
+                now,
+                true,
+            );
+        }
+        points
+            .iter()
+            .flat_map(|(x, y)| {
+                recognizer.handle_event_at_with_pinch(
+                    &touch_event(TouchId(2), TouchPhase::Moved, *x, *y),
+                    now + Duration::from_millis(16),
+                    true,
+                )
+            })
+            .map(|gesture| match gesture {
+                RecognizedTouchGesture::Pinch(pinch) => pinch.rotation,
+                other => panic!("expected pinch, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pinch_says_how_far_the_fingers_turned_clockwise() {
+        // Down, left, up and back to the right: a whole turn, a quarter each.
+        for turned in turns(&[(100., 200.), (0., 100.), (100., 0.), (200., 100.)]) {
+            assert!((turned - 90.).abs() < 1e-3, "{turned}");
+        }
+        // The other way is negative, also over the seam at the left.
+        let back = turns(&[(100., 0.), (0., 90.), (0., 110.)]);
+        assert!(back[0] < 0. && back[1] < 0. && back[2] < 0., "{back:?}");
+        assert!((back[2] + 11.42).abs() < 0.01, "{back:?}");
+    }
+
+    #[test]
+    fn a_plain_pinch_and_fingers_that_nearly_touch_report_no_turn() {
+        assert_eq!(turns(&[(300., 100.), (150., 100.)]), [0., 0.]);
+        // Past the first finger, within its reach: the direction means nothing.
+        assert_eq!(
+            turns(&[(105., 100.), (100., 106.), (95., 100.)]),
+            [0., 0., 0.]
         );
     }
 

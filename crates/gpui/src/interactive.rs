@@ -708,6 +708,13 @@ pub struct PinchEvent {
     /// For example, 0.1 represents a 10% zoom increase.
     pub delta: f32,
 
+    /// How far the fingers turned since the last event, in degrees.
+    /// Positive values turn clockwise.
+    ///
+    /// Two fingers on a touch screen report it. A trackpad pinch always has
+    /// zero.
+    pub rotation: f32,
+
     /// The modifiers that were held down during the pinch gesture.
     pub modifiers: Modifiers,
 
