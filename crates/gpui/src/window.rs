@@ -6197,6 +6197,55 @@ impl Window {
         Ok(())
     }
 
+    /// Paint a texture that the application rendered itself on the renderer's
+    /// GPU device, at the current z-index, stretched over `bounds`.
+    ///
+    /// `id` names the texture in the renderer's external texture registry
+    /// (`gpui_renderer_wgpu::set_external_texture`); `texture_size` is its size
+    /// in device pixels. Effects that read what was drawn before them, such
+    /// as `backdrop_blur`, see the texture like any other primitive.
+    ///
+    /// Renderers without an external texture registry draw nothing here.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_external_texture(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        id: u32,
+        texture_size: Size<DevicePixels>,
+        corner_radii: Corners<Pixels>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+        let tile = AtlasTile {
+            texture_id: crate::AtlasTextureId::external(id),
+            tile_id: crate::TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(DevicePixels(0), DevicePixels(0)),
+                size: texture_size,
+            },
+        };
+        let content_mask = self.snapped_content_mask();
+        let bounds = self.snap_bounds(bounds);
+        let corner_radii = corner_radii
+            .scale(self.scale_factor())
+            .clamp_radii_for_quad_size(bounds.size);
+        let opacity = self.element_opacity();
+        self.rendered_frame.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false.into(),
+            bounds,
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+        });
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

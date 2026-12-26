@@ -1797,6 +1797,7 @@ impl WgpuRendererCore {
                 clear_color.b.to_bits(),
                 clear_color.a.to_bits(),
                 self.atlas.content_generation(),
+                crate::external_texture::content_generation(),
             ]),
         );
         if let Some(gamma) = &self.last_gamma_params {
@@ -2938,6 +2939,10 @@ impl WgpuRendererCore {
             .retain(|texture_id, _| texture_ids.contains(texture_id));
 
         for texture_id in texture_ids {
+            if texture_id.is_external() {
+                self.prepare_external_texture_bind_group(texture_id);
+                continue;
+            }
             let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
                 self.resources_mut()
                     .atlas_texture_bind_groups
@@ -2963,6 +2968,34 @@ impl WgpuRendererCore {
                 },
             );
         }
+    }
+
+    /// Binds an application's external texture like an atlas texture, so the
+    /// polychrome sprite pipeline samples it.
+    fn prepare_external_texture_bind_group(&mut self, texture_id: AtlasTextureId) {
+        let id = texture_id.index & !AtlasTextureId::EXTERNAL;
+        let Some((view, generation)) = crate::external_texture::lookup(id) else {
+            self.resources_mut()
+                .atlas_texture_bind_groups
+                .remove(&texture_id);
+            return;
+        };
+        let is_current = self
+            .resources()
+            .atlas_texture_bind_groups
+            .get(&texture_id)
+            .is_some_and(|cached| cached.texture_generation == generation);
+        if is_current {
+            return;
+        }
+        let bind_group = self.create_texture_bind_group("external_texture_bind_group", &view);
+        self.resources_mut().atlas_texture_bind_groups.insert(
+            texture_id,
+            CachedTextureBindGroup {
+                texture_generation: generation,
+                bind_group,
+            },
+        );
     }
 
     fn draw_instances(
