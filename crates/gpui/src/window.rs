@@ -6220,7 +6220,7 @@ impl Window {
             return;
         }
         let tile = AtlasTile {
-            texture_id: AtlasTextureId::external(id),
+            texture_id: crate::AtlasTextureId::external(id),
             tile_id: crate::TileId(0),
             padding: 0,
             bounds: Bounds {
@@ -6229,12 +6229,12 @@ impl Window {
             },
         };
         let content_mask = self.snapped_content_mask();
-        let corner_radii = corner_radii
-            .clamp_radii_for_quad_size(bounds.size)
-            .scale(self.scale_factor());
-        let opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        let corner_radii = corner_radii
+            .scale(self.scale_factor())
+            .clamp_radii_for_quad_size(bounds.size);
+        let opacity = self.element_opacity();
+        self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale: false.into(),
