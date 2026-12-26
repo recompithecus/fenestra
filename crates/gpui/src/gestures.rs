@@ -84,7 +84,12 @@ fn shortest_turn(from: f32, to: f32) -> f32 {
     (to - from + 180.).rem_euclid(360.) - 180.
 }
 
-fn pinch_event(position: Point<Pixels>, delta: f32, rotation: f32, phase: TouchPhase) -> PinchEvent {
+fn pinch_event(
+    position: Point<Pixels>,
+    delta: f32,
+    rotation: f32,
+    phase: TouchPhase,
+) -> PinchEvent {
     PinchEvent {
         position,
         delta,
@@ -949,10 +954,7 @@ impl TouchGestureRecognizer {
                     // Fingers this close have no direction to speak of.
                     let apart = touch_distance(before.0, before.1).min(new_span) >= MIN_PINCH_SPAN;
                     let rotation = if apart {
-                        shortest_turn(
-                            direction(before.0, before.1),
-                            direction(first.1, second.1),
-                        )
+                        shortest_turn(direction(before.0, before.1), direction(first.1, second.1))
                     } else {
                         0.0
                     };
@@ -3237,7 +3239,10 @@ mod tests {
     fn a_plain_pinch_and_fingers_that_nearly_touch_report_no_turn() {
         assert_eq!(turns(&[(300., 100.), (150., 100.)]), [0., 0.]);
         // Past the first finger, within its reach: the direction means nothing.
-        assert_eq!(turns(&[(105., 100.), (100., 106.), (95., 100.)]), [0., 0., 0.]);
+        assert_eq!(
+            turns(&[(105., 100.), (100., 106.), (95., 100.)]),
+            [0., 0., 0.]
+        );
     }
 
     #[test]
