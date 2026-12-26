@@ -1629,21 +1629,20 @@ impl WaylandConnection {
         ) else {
             return;
         };
-        if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set_primary(item);
-            let Some(serial) = state.serial_tracker.selection_serial() else {
-                log::warn!(
-                    "Skipping Wayland primary selection ownership request because no keyboard or pointer press serial has been received"
-                );
-                return;
-            };
-            let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
-            for mime_type in TEXT_MIME_TYPES {
-                data_source.offer(mime_type.to_string());
-            }
-            data_source.offer(state.clipboard.self_mime());
-            primary_selection.set_selection(Some(&data_source), serial.as_raw());
+        state.clipboard.set_primary(item);
+        // The press is all that counts, as for the clipboard below.
+        let Some(serial) = state.serial_tracker.selection_serial() else {
+            log::warn!(
+                "Skipping Wayland primary selection ownership request because no key, pointer or touch press serial has been received"
+            );
+            return;
+        };
+        let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
+        for mime_type in TEXT_MIME_TYPES {
+            data_source.offer(mime_type.to_string());
         }
+        data_source.offer(state.clipboard.self_mime());
+        primary_selection.set_selection(Some(&data_source), serial.as_raw());
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
@@ -1654,23 +1653,24 @@ impl WaylandConnection {
         ) else {
             return;
         };
-        if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            let mime_types = Clipboard::mime_types(&item);
-            state.clipboard.set(item);
-            let Some(serial) = state.serial_tracker.selection_serial() else {
-                log::warn!(
-                    "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
-                );
-                return;
-            };
-            let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for mime_type in mime_types {
-                data_source.offer(mime_type);
-            }
-            data_source.offer(state.clipboard.self_mime());
-            data_device.set_selection(Some(&data_source), serial.as_raw());
+        let mime_types = Clipboard::mime_types(&item);
+        state.clipboard.set(item);
+        // Whether a window has focus does not matter: a finger gives none, and
+        // the pointer may have left since its press. The compositor decides, by
+        // the serial of the press.
+        let Some(serial) = state.serial_tracker.selection_serial() else {
+            log::warn!(
+                "Skipping Wayland clipboard ownership request because no key, pointer or touch press serial has been received"
+            );
+            return;
+        };
+        let data_source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+        for mime_type in mime_types {
+            data_source.offer(mime_type);
         }
+        data_source.offer(state.clipboard.self_mime());
+        data_device.set_selection(Some(&data_source), serial.as_raw());
     }
 
     pub(crate) fn invalidate_clipboard_reads(&self) {
@@ -3634,6 +3634,8 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
     }
 }
 
+#[cfg(test)]
+mod selection_tests;
 #[cfg(test)]
 mod test_compositor;
 
