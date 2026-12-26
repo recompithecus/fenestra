@@ -8495,7 +8495,8 @@ impl Window {
         match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
-                    let center = bounds.center();
+                    // `dispatch_event` takes what the platform sends: screen units.
+                    let center = zoom_point(bounds.center(), self.zoom);
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
                         position: center,
@@ -9336,6 +9337,63 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    /// Two buttons, one under the other. It counts the presses of each.
+    struct TwoButtons([Rc<Cell<usize>>; 2]);
+
+    impl Render for TwoButtons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |id: &'static str, count: &Rc<Cell<usize>>| {
+                let count = count.clone();
+                div()
+                    .id(id)
+                    .role(accesskit::Role::Button)
+                    .w(px(100.))
+                    .h(px(40.))
+                    .on_click(move |_, _, _| count.set(count.get() + 1))
+            };
+            div()
+                .child(div().h(px(200.)))
+                .child(button("above", &self.0[0]))
+                .child(button("below", &self.0[1]))
+        }
+    }
+
+    #[gpui::test]
+    fn an_accessibility_click_lands_on_its_node_in_a_zoomed_window(cx: &mut TestAppContext) {
+        for zoom in [1.0, 0.8, 1.25] {
+            let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+            let window: AnyWindowHandle = cx
+                .add_window({
+                    let counts = counts.clone();
+                    move |_, _| TwoButtons(counts)
+                })
+                .into();
+            cx.test_window(window).simulate_accessibility_activation();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.zoom = zoom;
+                window.draw(cx).clear(cx);
+                let below = window
+                    .a11y
+                    .node_bounds
+                    .iter()
+                    .filter(|(_, bounds)| bounds.size.height == px(40.))
+                    .max_by_key(|(_, bounds)| bounds.origin.y)
+                    .map(|(id, _)| *id)
+                    .unwrap();
+                let click = accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: below,
+                    data: None,
+                };
+                window.handle_a11y_action(click, cx);
+            })
+            .unwrap();
+            assert_eq!((counts[0].get(), counts[1].get()), (0, 1), "zoom {zoom}");
+        }
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {
