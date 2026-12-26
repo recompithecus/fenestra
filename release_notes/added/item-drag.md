@@ -1,0 +1,1 @@
+gpui: Add `Window::start_item_drag` and `Window::set_item_drag_image` to drag something of the application's own from one of its windows to another or out of them, with a picture at the pointer (Wayland).

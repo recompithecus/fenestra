@@ -43,12 +43,12 @@ use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, SystemInsets, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, DragImage,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
+    SystemInsets, TextInputConfiguration, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -2007,6 +2007,21 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn request_activation_token(&self) -> Option<Receiver<String>> {
+        let state = self.borrow();
+        let activation = state.globals.activation.as_ref()?;
+        let context = state.client.activation_context()?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let token = activation.get_activation_token(
+            &state.globals.qh,
+            PendingActivation::Token(std::sync::Mutex::new(Some(tx))),
+        );
+        token.set_serial(context.serial.as_raw(), &state.globals.seat);
+        token.set_surface(&context.requesting_surface);
+        token.commit();
+        Some(rx)
+    }
+
     fn request_attention(&self) {
         let state = self.borrow();
         if state.active {
@@ -2303,6 +2318,15 @@ impl PlatformWindow for WaylandWindow {
         state.client.start_external_drag(&state.surface, payload)
     }
 
+    fn start_item_drag(&self, mime_type: &str) -> bool {
+        let state = self.borrow();
+        state.client.start_item_drag(&state.surface, mime_type)
+    }
+
+    fn set_item_drag_image(&self, image: Option<&DragImage>) {
+        self.borrow().client.set_item_drag_image(image);
+    }
+
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
@@ -2436,6 +2460,21 @@ impl PlatformWindow for WaylandWindow {
             drop(state);
             client.update_ime_content_type(&configuration);
         }
+    }
+
+    /// text-input-v3 has no request for the on-screen keyboard. Saying again
+    /// what the focused text region holds tells the compositor that the region
+    /// answered the user's tap, which is when it may show one. A region that is
+    /// only now gaining focus says so by enabling input.
+    fn show_soft_keyboard(&self) {
+        let state = self.borrow();
+        if !state.active {
+            return;
+        }
+        let configuration = state.text_input_configuration.clone();
+        let client = state.client.clone();
+        drop(state);
+        client.update_ime_content_type(&configuration);
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

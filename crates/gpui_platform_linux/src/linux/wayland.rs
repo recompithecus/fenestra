@@ -3,6 +3,7 @@ mod clipboard;
 mod cursor;
 mod denial_insets;
 mod display;
+mod drag_icon;
 mod popup;
 mod serial;
 mod window;

@@ -1,6 +1,9 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, RenderImage, Size, point,
+    seal::Sealed,
+};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -693,8 +696,8 @@ impl Default for ScrollDelta {
 }
 
 /// A pinch gesture event from the platform, generated when the user performs
-/// a pinch-to-zoom gesture (typically on a trackpad), or by GPUI when two
-/// fingers on a touch screen spread or turn.
+/// a pinch-to-zoom gesture (typically on a trackpad).
+///
 #[derive(Clone, Debug, Default)]
 pub struct PinchEvent {
     /// The position of the pinch center on the window.
@@ -708,8 +711,8 @@ pub struct PinchEvent {
     /// How far the fingers turned since the last event, in degrees.
     /// Positive values turn clockwise.
     ///
-    /// Two fingers on a touch screen report it, also when they turn without
-    /// spreading: `delta` is zero then. A trackpad pinch always has zero.
+    /// Two fingers on a touch screen report it. A trackpad pinch always has
+    /// zero.
     pub rotation: f32,
 
     /// The modifiers that were held down during the pinch gesture.
@@ -843,6 +846,18 @@ impl ExternalPaths {
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+}
+
+/// The picture a pointer carries in a drag started with
+/// [`Window::start_item_drag`](crate::Window::start_item_drag).
+#[derive(Clone)]
+pub struct DragImage {
+    /// Its first frame is shown.
+    pub image: Arc<RenderImage>,
+    /// How large it is shown.
+    pub size: Size<Pixels>,
+    /// Where in it the pointer is.
+    pub grip: Point<Pixels>,
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is

@@ -96,11 +96,12 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
-    reveal_path_internal,
+    modifiers_from_xkb, new_xkb_context, open_path_internal, open_uri_internal,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
+        drag_icon::DragIcon,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
         window::WaylandWindow,
@@ -108,7 +109,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels,
+    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels, DragImage,
     ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
@@ -576,6 +577,13 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    /// Of something of the application's own.
+    item: Option<ItemDrag>,
+}
+
+struct ItemDrag {
+    mime_type: String,
+    icon: DragIcon,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -607,10 +615,14 @@ pub(crate) struct KeyRepeat {
 pub(crate) enum PendingActivation {
     /// URI to open in the web browser.
     Uri(String),
+    /// File path to open with the system's default application.
+    OpenPath(PathBuf),
     /// Path to open in the file explorer.
     Path(PathBuf),
     /// A window from ourselves to raise.
     Window(ObjectId),
+    /// Caller-requested activation token to forward over portal or env.
+    Token(std::sync::Mutex<Option<futures::channel::oneshot::Sender<String>>>),
 }
 
 impl WaylandClientState {
@@ -761,8 +773,59 @@ impl WaylandClientStatePtr {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            item: None,
         });
         true
+    }
+
+    pub(super) fn start_item_drag(&self, surface: &wl_surface::WlSurface, mime_type: &str) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+
+        let Some(window) = get_window(&mut state, &surface.id()) else {
+            return false;
+        };
+        let (Some(data_device_manager), Some(data_device)) = (
+            state.globals.data_device_manager.as_ref(),
+            state.data_device.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let serial = state.serial_tracker.get(SerialKind::MousePress);
+        let source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
+        source.offer(mime_type.to_string());
+        source.set_actions(DndAction::Move);
+        let icon = DragIcon::new(&state.globals);
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            Some(icon.surface()),
+            serial.as_raw(),
+        );
+
+        state.external_drag = Some(ExternalDrag {
+            source,
+            bytes: Vec::new(),
+            window,
+            item: Some(ItemDrag {
+                mime_type: mime_type.to_string(),
+                icon,
+            }),
+        });
+        true
+    }
+
+    pub(super) fn set_item_drag_image(&self, image: Option<&DragImage>) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let state = &mut *state;
+        if let Some(drag) = &mut state.external_drag
+            && let Some(item) = &mut drag.item
+        {
+            item.icon.show(&state.globals, image).log_err();
+        }
     }
 
     pub(super) fn enable_ime(&self) {
@@ -1511,6 +1574,29 @@ impl WaylandConnection {
         }
     }
 
+    pub(crate) fn open_path(&self, path: PathBuf) {
+        let state = self.0.borrow();
+        if let (Some(activation), Some(context)) = (
+            state.globals.activation.clone(),
+            state.serial_tracker.activation_context(),
+        ) {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::OpenPath(path),
+            );
+            token.set_serial(context.serial.as_raw(), &state.wl_seat);
+            token.set_surface(&context.requesting_surface);
+            token.commit();
+        } else {
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
+            open_path_internal(executor, path, None, state.graphical_environment.clone());
+        }
+    }
+
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         let state = self.0.borrow();
         if let (Some(activation), Some(context)) = (
@@ -2041,6 +2127,9 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 PendingActivation::Uri(uri) => {
                     open_uri_internal(executor, uri, Some(token), environment)
                 }
+                PendingActivation::OpenPath(path) => {
+                    open_path_internal(executor, path.clone(), Some(token), environment)
+                }
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
                 }
@@ -2050,6 +2139,13 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                         (get_window(&mut state, window), activation)
                     {
                         activation.activate(token, &window.surface());
+                    }
+                }
+                PendingActivation::Token(sender) => {
+                    if let Ok(mut guard) = sender.lock()
+                        && let Some(tx) = guard.take()
+                    {
+                        let _ = tx.send(token);
                     }
                 }
             }
@@ -3221,8 +3317,24 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
-                    let uri_read_generation =
-                        state.drag.begin_uri_read(Point::new(x.into(), y.into()));
+                    let position = Point::new(x.into(), y.into());
+                    // Our own item is over a window of ours. There are no files
+                    // to read.
+                    if let Some(drag) = &state.external_drag
+                        && let Some(item) = &drag.item
+                    {
+                        data_offer.accept(serial, Some(item.mime_type.clone()));
+                        data_offer.set_actions(DndAction::Move, DndAction::Move);
+                        state.drag.data_offer = Some(data_offer);
+                        state.drag.window = Some(drag_window);
+                        let input = state.drag.handle_motion(position);
+                        drop(state);
+                        if let Some((drag_window, input)) = input {
+                            drag_window.handle_input(input);
+                        }
+                        return;
+                    }
+                    let uri_read_generation = state.drag.begin_uri_read(position);
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);

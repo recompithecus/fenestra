@@ -170,6 +170,10 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.open_uri(uri), headless => ())
     }
 
+    pub(crate) fn open_path(&self, path: PathBuf) {
+        dispatch!(self, connection => connection.open_path(path), headless => ())
+    }
+
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         dispatch!(self, connection => connection.reveal_path(path), headless => ())
     }

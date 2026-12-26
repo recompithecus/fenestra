@@ -914,23 +914,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn open_with_system(&self, path: &Path) {
-        let path = path.to_owned();
-        let environment = self.connection.borrow().graphical_environment();
-        self.foreground_executor()
-            .background_executor()
-            .spawn(async move {
-                let mut command = new_std_command("xdg-open");
-                command.arg(path);
-                if let Some(environment) = environment {
-                    environment.apply_to(&mut command);
-                }
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "running on a background thread, so blocking is fine"
-                )]
-                command.status().context("invoking xdg-open").log_err();
-            })
-            .detach();
+        self.connection.borrow().open_path(path.to_owned());
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
@@ -1189,6 +1173,37 @@ pub(super) fn open_uri_internal(
             })
             .detach();
     }
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn open_path_internal(
+    executor: BackgroundExecutor,
+    path: PathBuf,
+    activation_token: Option<String>,
+    environment: GraphicalEnvironment,
+) {
+    executor
+        .spawn(async move {
+            if let Some(file) = File::open(path.clone()).log_err() {
+                match ashpd::desktop::open_uri::OpenFileRequest::default()
+                    .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
+                    .send_file(&file.as_fd())
+                    .await
+                    .and_then(|response| response.response())
+                {
+                    Ok(()) => return,
+                    Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return,
+                    Err(e) => log::error!("Failed to open path via portal: {}", e),
+                }
+            }
+            run_open_commands(
+                path.as_os_str(),
+                activation_token.as_deref(),
+                &environment,
+            )
+            .await;
+        })
+        .detach();
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]

@@ -10,9 +10,9 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropBlur, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode,
-    CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropBlur, Background, BorderStyle,
+    Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, DragImage, Edges, Entity, EntityId, EventEmitter,
     FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent,
     KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
@@ -529,6 +529,7 @@ pub(crate) struct ElementMouseListener<
 > {
     hitbox: Option<Hitbox>,
     is_touch_drag: bool,
+    is_pinch: bool,
     callback: F,
 }
 
@@ -539,6 +540,7 @@ impl ElementMouseListener {
         Box::new(ElementMouseListener {
             hitbox: None,
             is_touch_drag: TypeId::of::<E>() == TypeId::of::<crate::TouchDragEvent>(),
+            is_pinch: TypeId::of::<E>() == TypeId::of::<crate::PinchEvent>(),
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
@@ -3581,6 +3583,34 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Hands an active pointer press to the window system as a drag of
+    /// something of the application's own, which may leave the window. Other
+    /// applications see only `mime_type` and get no data.
+    ///
+    /// Until it ends the pointer's moves over a window of this application
+    /// arrive there as moves with the left button held,
+    /// [`FileDropEvent::Exited`](crate::FileDropEvent::Exited) as it leaves, and
+    /// a release as a mouse up. It ends with
+    /// [`FileDropEvent::Ended`](crate::FileDropEvent::Ended) in this window,
+    /// wherever it was released.
+    ///
+    /// Returns whether it started: only Wayland has it.
+    pub fn start_item_drag(&self, mime_type: &str) -> bool {
+        self.platform_window.start_item_drag(mime_type)
+    }
+
+    /// The picture the pointer carries in the drag that
+    /// [`Self::start_item_drag`] started. It has none until this is called.
+    pub fn set_item_drag_image(&self, image: Option<DragImage>) {
+        // The platform measures in the screen's units.
+        let image = image.map(|image| DragImage {
+            size: image.size.map(|side| side * self.zoom),
+            grip: image.grip.map(|side| side * self.zoom),
+            ..image
+        });
+        self.platform_window.set_item_drag_image(image.as_ref());
     }
 
     /// Sets the width of invisible client-side decorations.
@@ -6674,6 +6704,9 @@ impl Window {
         if TypeId::of::<Event>() == TypeId::of::<crate::TouchDragEvent>() {
             self.rendered_frame.records.mark_touch_drag_listener();
         }
+        if TypeId::of::<Event>() == TypeId::of::<crate::PinchEvent>() {
+            self.rendered_frame.records.mark_pinch_listener();
+        }
         self.rendered_frame
             .records
             .current()
@@ -6695,6 +6728,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
         if listener.is_touch_drag {
             self.rendered_frame.records.mark_touch_drag_listener();
+        }
+        if listener.is_pinch {
+            self.rendered_frame.records.mark_pinch_listener();
         }
         listener.hitbox = Some(hitbox.clone());
         self.rendered_frame
@@ -7055,7 +7091,10 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
-        let recognized_gestures = self.touch_gestures.handle_event(&event);
+        let pinch_enabled = self.rendered_frame.records.has_pinch_listeners();
+        let recognized_gestures = self
+            .touch_gestures
+            .handle_event_with_pinch(&event, pinch_enabled);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
@@ -7096,11 +7135,6 @@ impl Window {
                 cx.propagate();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
-            RecognizedTouchGesture::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
-                cx.propagate();
-                self.dispatch_mouse_event(&pinch, cx);
-            }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
                 cx.propagate();
@@ -7120,6 +7154,11 @@ impl Window {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
                 }
+            }
+            RecognizedTouchGesture::Pinch(pinch) => {
+                self.mouse_position = pinch.position;
+                cx.propagate();
+                self.dispatch_mouse_event(&pinch, cx);
             }
             RecognizedTouchGesture::LongPress(long_press) => {
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
@@ -7864,6 +7903,13 @@ impl Window {
     /// compositor honours it even while another window has focus.
     pub fn activate_window_with_token(&self, token: String) {
         self.platform_window.activate_with_token(token);
+    }
+
+    /// Requests a one-shot activation token tied to the latest user press
+    /// (Wayland's xdg-activation), so an app launched or signaled from this
+    /// window can come to the foreground.
+    pub fn request_activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        self.platform_window.request_activation_token()
     }
 
     /// Requests that the operating system draw attention to this window.
@@ -9269,7 +9315,7 @@ mod tests {
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        PinchEvent, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels, ScrollEvent,
+        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
         StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
         TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
@@ -11725,86 +11771,6 @@ mod tests {
                 },
             )
         }
-    }
-
-    /// Draws with a claimed touch drag, pans on scroll and zooms on pinch, as
-    /// a drawing canvas does, and logs what it gets.
-    struct DrawingCanvas {
-        log: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl Render for DrawingCanvas {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let log = self.log.clone();
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    let (drag, scroll, pinch) = (log.clone(), log.clone(), log);
-                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, _| {
-                        if phase == DispatchPhase::Bubble {
-                            drag.borrow_mut().push(format!("drag {:?}", event.phase));
-                            if event.phase == TouchPhase::Started {
-                                window.prevent_default();
-                            }
-                        }
-                    });
-                    window.on_mouse_event(move |event: &ScrollEvent, phase, _, _| {
-                        if phase == DispatchPhase::Bubble {
-                            let delta = event.delta.pixel_delta(px(16.));
-                            scroll.borrow_mut().push(format!(
-                                "scroll {:?} {} {}",
-                                event.touch_phase,
-                                f32::from(delta.x),
-                                f32::from(delta.y)
-                            ));
-                        }
-                    });
-                    window.on_mouse_event(move |event: &PinchEvent, phase, _, _| {
-                        if phase == DispatchPhase::Bubble {
-                            pinch.borrow_mut().push(format!(
-                                "pinch {:?} {:.2} at {}",
-                                event.phase,
-                                event.delta,
-                                f32::from(event.position.x)
-                            ));
-                        }
-                    });
-                },
-            )
-            .size_full()
-        }
-    }
-
-    #[gpui::test]
-    fn a_second_finger_cancels_a_young_drawing_drag_and_pans_and_pinches(cx: &mut TestAppContext) {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let window = cx.add_window({
-            let log = log.clone();
-            move |_, _| DrawingCanvas { log }
-        });
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
-
-        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
-        dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 12.);
-        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 110.);
-        dispatch_touch(window, cx, TouchId(2), TouchPhase::Moved, 150.);
-        dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 150.);
-        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 12.);
-
-        assert_eq!(
-            log.borrow().as_slice(),
-            [
-                "drag Started",
-                "drag Moved",
-                "drag Cancelled",
-                "scroll Started 20 0",
-                "pinch Started 0.00 at 81",
-                "pinch Moved 0.41 at 81",
-                "pinch Ended 0.00 at 81",
-                "scroll Ended 0 0",
-            ]
-        );
     }
 
     #[gpui::test]

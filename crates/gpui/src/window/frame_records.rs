@@ -133,6 +133,8 @@ pub(crate) struct FrameRecord {
     has_outer_groups: bool,
     /// True if this record registered a [`crate::TouchDragEvent`] listener.
     has_touch_drag_listeners: bool,
+    /// True if this record registered a [`crate::PinchEvent`] listener.
+    has_pinch_listeners: bool,
 }
 
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
@@ -445,6 +447,7 @@ impl FrameRecords {
         root_record.painted = false;
         root_record.has_outer_groups = false;
         root_record.has_touch_drag_listeners = false;
+        root_record.has_pinch_listeners = false;
         let new_root = self.records.insert(root_record);
         self.root = new_root;
         self.current = new_root;
@@ -517,6 +520,7 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         record.has_touch_drag_listeners = false;
+        record.has_pinch_listeners = false;
         record.mouse_listeners.clear();
         record.paint_operations.clear();
         freed
@@ -546,6 +550,7 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         record.has_touch_drag_listeners = false;
+        record.has_pinch_listeners = false;
         if is_root {
             self.root_pool = Some(record);
         } else {
@@ -598,6 +603,7 @@ impl FrameRecords {
         record.painted = false;
         record.has_outer_groups = false;
         record.has_touch_drag_listeners = false;
+        record.has_pinch_listeners = false;
         let id = self.records.insert(record);
         if self.tx_depth > 0 {
             self.allocated_in_tx.push(id);
@@ -725,6 +731,27 @@ impl FrameRecords {
             .paint_children
             .iter()
             .any(|child| self.subtree_has_touch_drag_listeners(child.record))
+    }
+
+    pub(crate) fn mark_pinch_listener(&mut self) {
+        self.records[self.current].has_pinch_listeners = true;
+    }
+
+    pub(crate) fn has_pinch_listeners(&self) -> bool {
+        self.subtree_has_pinch_listeners(self.root)
+    }
+
+    fn subtree_has_pinch_listeners(&self, id: FrameRecordId) -> bool {
+        let Some(record) = self.records.get(id) else {
+            return false;
+        };
+        if record.has_pinch_listeners {
+            return true;
+        }
+        record
+            .paint_children
+            .iter()
+            .any(|child| self.subtree_has_pinch_listeners(child.record))
     }
 
     pub(crate) fn hitbox_mut(&mut self, id: FrameRecordId, index: usize) -> Option<&mut Hitbox> {
