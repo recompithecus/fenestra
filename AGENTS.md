@@ -3,41 +3,30 @@
 These are traps that past changes fell into. For how GPUI works, read the code
 and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Public API and backends
+## Public API and dependencies
 
-- Implement a platform capability on every backend, or say in the PR which
-  backends are left out and why. Say which platforms you did not test.
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
   report it upstream rather than working around it in GPUI. If GPUI needs a
   workaround until the upstream fix ships, link the upstream issue next to it.
-- When renaming or removing public API, keep a `#[deprecated]` alias for a
-  release so applications can migrate. Put platform-specific helpers in the
-  platform crate, not in `gpui`.
-- Add an entry under **Unreleased** in `RELEASE_NOTES.md` for changes that
-  applications using GPUI could notice: public API, behavior, observable bug
-  fixes, platform support. See the top of that file for the format and what
-  doesn't need an entry.
+- When renaming or removing public API, prefer a deprecated alias for one
+  release unless preserving compatibility would change the final API design.
+  Follow the [deprecation and migration rules](release_notes/README.md#deprecations).
+- Add a [release note fragment](release_notes/README.md) for breaking changes,
+  noteworthy new features, observable behavior changes and bug fixes, or
+  changes to platform support or system requirements. Skip minor API additions
+  unless they give applications a noteworthy new capability. Run
+  `./script/release-notes check`.
 
 ## Platform backends
 
-- When changing platform behavior, build or test on the affected target. A
-  macOS workspace build can compile an empty Linux or Windows backend without
-  checking the code you changed. Check `x11` and `wayland` independently when
-  touching Linux feature gates.
-- Never update `App` or a window synchronously from an OS callback. Win32 and
-  AppKit re-enter window procedures and delegates while GPUI is already
-  updating, which panics with a double borrow or deadlocks. Defer the work to
-  the foreground executor.
-- Don't make blocking OS calls on the foreground thread: XPC and notification
-  services, modal dialogs, the credential store, and system font refreshes.
-- When code must pick an implementation for every target, write one
-  `cfg_select!` with a `_` arm for the rest, not a run of `#[cfg]` blocks
-  closed by a hand-written `not(any(...))`. `cfg_select!` takes the first
-  matching arm, so adding a platform can't leave a target matching two blocks
-  or none.
-- Backends differ in which callbacks fire and when (for example, Wayland does
-  not send a resize callback for every configure). Check each backend instead
-  of assuming another backend's ordering.
+Before changing platform behavior, OS callbacks or target selection, read
+[Changing platform backends](docs/platform-backends.md).
+
+- Implement capabilities on every backend. Build or test on affected targets.
+  In the PR, explain any omissions and name the platforms you didn't test.
+- Never update `App` or a window synchronously from an OS callback. Defer
+  the update to the foreground executor. Keep blocking calls off that thread.
+- Run work on GPUI's executors, not `std::thread`.
 
 ## Unsafe code and FFI
 
@@ -52,6 +41,8 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Rendering and caching
 
+- For changes to rendered output, check the [visual test catalog](crates/gpui_visual_tests/README.md)
+  for relevant scenes and invariants. Visual CI doesn't run on PRs.
 - Anything that changes what a cached view paints, such as inherited opacity,
   must be part of its reuse key and must be available in prepaint, where reuse
   is decided.
@@ -62,28 +53,56 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - Callbacks and tasks stored on an entity capture `WeakEntity`, not `Entity`,
   so they don't keep it alive.
 
+## Types and matching
+
+Prefer representations that make incomplete changes fail to compile. When
+adding a field, variant or capability, ask which code should have to
+acknowledge it. Treat compiler errors as a worklist of decisions. Don't add
+a fallback just to get back to a clean build.
+
+When designing types, changing interfaces or refactoring state machines,
+read [Designing for Compiler-Assisted Change](docs/rust-design.md).
+
+- Match GPUI enums exhaustively. When a new variant needs a decision,
+  `matches!` and `if let` can hide it as readily as `_`.
+- Destructure whole structs in handwritten equality, hashing, cache keys,
+  conversions and diffs. Name ignored fields (`field: _`). Avoid `..` in
+  patterns and constructors where new fields need a decision.
+- Don't pass identifiers or keys as bare `String`/`SharedString`; give them a
+  newtype. Prefer an enum to a `bool` parameter when call sites would read
+  as `foo(true, false)`.
+- Parse platform and FFI input into precise types at the boundary rather
+  than checking it and passing the raw value on.
+
 ## Tests and benchmarks
 
+- Prefer [shared platform tests](CONTRIBUTING.md#where-to-put-tests) for
+  behavior implemented by multiple backends, even when fixing only one.
+  Use the same inputs and assertions against each real implementation in
+  `crates/gpui_platform/tests/`, as in `text_system.rs`. Keep only private
+  implementation details and platform-specific guarantees in backend tests.
+- Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
+  not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then
   make the fix and confirm the test passes. Drive the real event sequence rather
   than calling the fixed function directly.
-- In GPUI tests that drive `run_until_parked()`, use
-  `cx.background_executor().timer(duration)` rather than `async_io::Timer::after` or `smol::Timer::after`.
-  The test dispatcher needs to see the timer to advance the task.
-- Use `cx.is_test()` for behavior that must differ under tests, not
-  `cfg(feature = "test-support")`: applications may compile `test-support` into
-  production builds. Gate test-only helpers with
-  `cfg(any(test, feature = "test-support"))`.
-- Never assert wall-clock durations in tests. Use the test scheduler's clock.
-- Keep performance benchmarks on `bench-support`, not `test-support`. The
-  deterministic test scheduler is not representative of the platform executor.
-- The `gpui-test` and `gpui-bench` skills serve both work in this repository
-  and applications built on GPUI, so keep details that only apply here out of
-  them. Benchmark specifics for this repository go in
-  `gpui-bench-contributing`, which agents load alongside `gpui-bench` here.
-- `SCHEDULER_NONINTERACTIVE=1` suppresses the seed progress output of
-  `gpui_scheduler::TestScheduler::many` in the `gpui_scheduler` crate's own
-  tests. It does not affect `#[gpui::test]`.
-- The browser gallery in `crates/gpui_platform_web/examples/hello_web` has its own Cargo
-  workspace and toolchain. Test it from that directory; root workspace tests
-  do not build or run the gallery.
+- A new test that passes has not yet shown that it checks anything. Break the
+  code it covers by hand (invert a condition, drop a call, return early), watch
+  the test fail, then revert. If it still passes, it is not exercising the
+  branch you meant it to.
+- For GPUI tests, follow [gpui-test](.agents/skills/gpui-test/SKILL.md) for
+  scheduler timers, seeds and diagnostics. Gate test-only helpers with
+  `cfg(any(test, feature = "test-support"))`, but branch on `cx.is_test()`
+  for runtime behavior. Applications can enable `test-support` in production.
+- Never assert wall-clock durations in tests, and never sleep in a test to wait
+  for, order or make time pass for other work. Wait on a channel, barrier or
+  task, and advance the test scheduler's clock. Sleep only when real elapsed
+  time is the behavior under test, such as a timeout or a profiler measuring a
+  slow poll, and then assert only lower bounds, which a sleep always meets.
+- For benchmarks, use `bench-support`, not `test-support`. Read
+  [gpui-bench](.agents/skills/gpui-bench/SKILL.md) alongside
+  [gpui-bench-contributing](.agents/skills/gpui-bench-contributing/SKILL.md).
+- Test the [browser gallery](docs/src/platforms/web.md#run-the-gallery)
+  from its own workspace, not the root. For the gallery and
+  `website/demos/counter`, update only the root `Cargo.lock`;
+  [script/sync-lockfile](script/sync-lockfile) derives their uncommitted lockfiles.

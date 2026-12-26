@@ -1,16 +1,14 @@
-//! Visual test platform that combines real rendering (macOs-only for now) with controllable TestDispatcher.
+//! Visual test platform combining native macOS rendering with deterministic scheduling.
 //!
 //! This platform is used for visual tests that need:
 //! - Real rendering (e.g. Metal/compositor) for accurate screenshots
-//! - Deterministic task scheduling via TestDispatcher
+//! - Deterministic task scheduling
 //! - Controllable time via `advance_clock`
 
-use crate::ScreenCaptureSource;
 use crate::{
-    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -22,16 +20,15 @@ use std::{
     sync::Arc,
 };
 
-/// A platform that combines real Mac rendering with controllable TestDispatcher.
+/// A platform that combines native macOS rendering with deterministic scheduling.
 ///
 /// This allows visual tests to:
 /// - Render real UI via Metal for accurate screenshots
-/// - Control task scheduling deterministically via TestDispatcher
+/// - Control task scheduling using the application's executors
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
 pub struct VisualTestPlatform {
-    dispatcher: TestDispatcher,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
+    quit_callback: super::test::QuitCallback,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
     find_pasteboard: Mutex<Option<ClipboardItem>>,
@@ -40,37 +37,23 @@ pub struct VisualTestPlatform {
 impl VisualTestPlatform {
     /// Creates a new VisualTestPlatform with the given random seed.
     ///
-    /// The seed is used for deterministic random number generation in the TestDispatcher.
+    /// The seed controls the test scheduler's execution order.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
-        let dispatcher = TestDispatcher::new(seed);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
 
         Self {
-            dispatcher,
-            background_executor,
             foreground_executor,
+            quit_callback: Default::default(),
             platform,
             clipboard: Mutex::new(None),
             find_pasteboard: Mutex::new(None),
         }
-    }
-
-    /// Returns a reference to the TestDispatcher for controlling task scheduling and time.
-    pub fn dispatcher(&self) -> &TestDispatcher {
-        &self.dispatcher
     }
 }
 
 impl Platform for VisualTestPlatform {
     fn platform_info(&self) -> crate::PlatformInfo {
         self.platform.platform_info()
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -81,15 +64,19 @@ impl Platform for VisualTestPlatform {
         self.platform.text_system()
     }
 
-    fn run(&self, _on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        panic!("VisualTestPlatform::run should not be called in tests")
+    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        on_finish_launching();
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        self.quit_callback.request(&self.foreground_executor);
+    }
 
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
 
     fn activate(&self, _ignoring_other_apps: bool) {}
+
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
     fn hide(&self) {}
 
@@ -115,16 +102,6 @@ impl Platform for VisualTestPlatform {
 
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         self.platform.window_stack()
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        self.platform.screen_capture_sources()
     }
 
     fn open_window(
@@ -180,27 +157,11 @@ impl Platform for VisualTestPlatform {
         self.platform.open_with_system(path)
     }
 
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
-
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        None
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.quit_callback.set(callback);
     }
 
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn crate::Action) -> bool>) {}
+    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
     fn app_path(&self) -> Result<PathBuf> {
         self.platform.app_path()
@@ -260,17 +221,11 @@ impl Platform for VisualTestPlatform {
         self.platform.keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.platform.keyboard_mapper()
-    }
-
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn thermal_state(&self) -> super::ThermalState {
-        super::ThermalState::Nominal
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
     }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow::anyhow!(

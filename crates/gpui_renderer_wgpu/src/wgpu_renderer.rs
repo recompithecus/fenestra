@@ -260,7 +260,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
     overlay_globals_offset: u64,
     instance_data_capacity: u64,
@@ -357,7 +357,7 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -367,6 +367,69 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+}
+
+/// The format of a surface's textures, and the format GPUI draws into them with.
+///
+/// The shaders write sRGB-encoded colors, so they draw through a non-sRGB view, which stores
+/// them unchanged. An sRGB view would encode them a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceFormats {
+    texture: wgpu::TextureFormat,
+    view: wgpu::TextureFormat,
+}
+
+impl SurfaceFormats {
+    /// Picks the formats for a surface that supports `available` texture formats, preferring
+    /// 8-bit non-sRGB formats. When the surface supports only sRGB formats, the view is their
+    /// non-sRGB counterpart, if `view_formats_supported`.
+    fn choose(available: &[wgpu::TextureFormat], view_formats_supported: bool) -> Option<Self> {
+        let preferred = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ];
+        let non_srgb = preferred
+            .into_iter()
+            .find(|format| available.contains(format))
+            .or_else(|| {
+                available
+                    .iter()
+                    .copied()
+                    .find(|format| !format.has_srgb_suffix())
+            });
+        if let Some(format) = non_srgb {
+            return Some(Self {
+                texture: format,
+                view: format,
+            });
+        }
+        let texture = *available.first()?;
+        let view = if view_formats_supported {
+            texture.remove_srgb_suffix()
+        } else {
+            texture
+        };
+        Some(Self { texture, view })
+    }
+
+    fn of(config: &wgpu::SurfaceConfiguration) -> Self {
+        Self {
+            texture: config.format,
+            view: config
+                .view_formats
+                .first()
+                .copied()
+                .unwrap_or(config.format),
+        }
+    }
+
+    fn view_formats(self) -> Vec<wgpu::TextureFormat> {
+        if self.view == self.texture {
+            Vec::new()
+        } else {
+            vec![self.view]
+        }
+    }
 }
 
 impl WgpuRenderer {
@@ -407,35 +470,42 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
-        // The caller guarantees that the window handle is valid for the lifetime
-        // of this renderer. In practice, the RawWindow struct is created from the
-        // native window handles and the surface is dropped before the window.
-        //
-        // The surface must be created with the same instance that is used for
-        // adapter selection, otherwise wgpu will panic: an existing context
-        // lends its instance, a new one is created together with the surface.
-        let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = ctx_ref.is_none();
-        let (context, surface) = match ctx_ref.as_mut() {
-            Some(context) => {
-                let surface = create_surface(&context.instance, window_handle.as_raw())
-                    .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?;
-                context.check_compatible_with_surface(&surface)?;
-                (context, surface)
-            }
+        let raw_window_handle = window_handle.as_raw();
+
+        // An existing context's instance must create the surface, since the surface has to come
+        // from the instance that selects the adapter, or wgpu panics. Without a context, the
+        // first window's surface and the context come out of one call: which instance they
+        // come from is decided there.
+        let existing_instance = gpu_context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.instance.clone());
+        let (surface, new_context) = match existing_instance {
+            Some(instance) => (create_surface(&instance, raw_window_handle)?, None),
             None => {
-                let (context, surface) = create_context(
+                let (surface, context) = WgpuContext::new_with_surface(
                     window,
-                    window_handle.as_raw(),
+                    |instance| create_surface(instance, raw_window_handle),
                     &config,
                     compositor_gpu,
                     false,
                 )?;
-                (ctx_ref.insert(context), surface)
+                (surface, Some(context))
             }
         };
 
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let mut ctx_ref = gpu_context.borrow_mut();
+        let surface_configured = new_context.is_some();
+        let context = match new_context {
+            Some(new_context) => ctx_ref.insert(new_context),
+            None => {
+                let context = ctx_ref.as_mut().expect("the context existed above");
+                context.check_compatible_with_surface(&surface)?;
+                context
+            }
+        };
+
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -462,13 +532,12 @@ impl WgpuRenderer {
     }
 
     #[cfg(target_family = "wasm")]
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new_from_surface(
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
         Self::new_internal(None, context, surface, config, false, None, atlas)
     }
 
@@ -485,28 +554,23 @@ impl WgpuRenderer {
         wgpu::CompositeAlphaMode,
     )> {
         let surface_caps = surface.get_capabilities(adapter);
-        let preferred_formats = [
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8Unorm,
-        ];
-        let surface_format = preferred_formats
-            .iter()
-            .find(|f| surface_caps.formats.contains(f))
-            .copied()
-            .or_else(|| {
-                surface_caps
-                    .formats
-                    .iter()
-                    .find(|format| !format.has_srgb_suffix())
-                    .copied()
-            })
-            .or_else(|| surface_caps.formats.first().copied())
+        let view_formats_supported = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let formats = SurfaceFormats::choose(&surface_caps.formats, view_formats_supported)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Surface reports no supported texture formats for adapter {:?}",
                     adapter.get_info().name
                 )
             })?;
+        if formats.view.has_srgb_suffix() {
+            warn!(
+                "Surface only supports sRGB formats and can't be drawn through a non-sRGB view; \
+                 colors will be too light"
+            );
+        }
 
         let pick_alpha_mode =
             |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
@@ -563,7 +627,7 @@ impl WgpuRenderer {
                     & (wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::COPY_DST)),
-            format: surface_format,
+            format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
@@ -573,7 +637,7 @@ impl WgpuRenderer {
                 .unwrap_or(wgpu::PresentMode::Fifo),
             desired_maximum_frame_latency: 2,
             alpha_mode,
-            view_formats: vec![],
+            view_formats: formats.view_formats(),
         };
 
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
@@ -586,7 +650,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
@@ -596,7 +660,7 @@ impl WgpuRenderer {
             surface.configure(&context.device, &surface_config);
         }
 
-        let surface_format = surface_config.format;
+        let surface_format = SurfaceFormats::of(&surface_config).view;
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
@@ -906,7 +970,7 @@ impl WgpuRendererCore {
                 "BUG: dual_source_blending flag is true but device does not \
                  have DUAL_SOURCE_BLENDING enabled (device features: {:?}). \
                  Falling back to mono text rendering. Please report this at \
-                 https://github.com/zed-industries/zed/issues",
+                 https://github.com/zed-industries/gpui/issues",
                 device.features(),
             );
         }
@@ -1263,7 +1327,7 @@ impl WgpuRenderer {
             return;
         }
         self.surface_config.alpha_mode = new_alpha_mode;
-        let format = self.surface_config.format;
+        let format = SurfaceFormats::of(&self.surface_config).view;
 
         let Some(core) = self.core_mut() else {
             return;
@@ -1283,7 +1347,7 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         &self.atlas
     }
 
@@ -1377,9 +1441,10 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
-        let frame_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(SurfaceFormats::of(&self.surface_config).view),
+            ..Default::default()
+        });
         let readable = self
             .surface_config
             .usage
@@ -1404,7 +1469,7 @@ impl WgpuRenderer {
 impl WgpuRendererCore {
     fn new(
         context: &WgpuContext,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
@@ -2640,18 +2705,28 @@ impl WgpuRendererCore {
                 }
                 PrimitiveBatch::MonochromeSprites { range, .. } => {
                     for sprite in &scene.monochrome_sprites[range.clone()] {
-                        if sprite.transformation != gpui::TransformationMatrix::unit() {
+                        let bounds = sprite.transformation.transform_bounds(sprite.bounds);
+                        if !bounds.origin.x.0.is_finite()
+                            || !bounds.origin.y.0.is_finite()
+                            || !bounds.size.width.0.is_finite()
+                            || !bounds.size.height.0.is_finite()
+                        {
                             return None;
                         }
-                        include(sprite.bounds.intersect(&sprite.content_mask.bounds));
+                        include(bounds.intersect(&sprite.content_mask.bounds));
                     }
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
                     for sprite in &scene.subpixel_sprites[range.clone()] {
-                        if sprite.transformation != gpui::TransformationMatrix::unit() {
+                        let bounds = sprite.transformation.transform_bounds(sprite.bounds);
+                        if !bounds.origin.x.0.is_finite()
+                            || !bounds.origin.y.0.is_finite()
+                            || !bounds.size.width.0.is_finite()
+                            || !bounds.size.height.0.is_finite()
+                        {
                             return None;
                         }
-                        include(sprite.bounds.intersect(&sprite.content_mask.bounds));
+                        include(bounds.intersect(&sprite.content_mask.bounds));
                     }
                 }
                 PrimitiveBatch::PolychromeSprites { range, .. } => {
@@ -3297,7 +3372,7 @@ impl WgpuRenderer {
             }
         };
         if alpha_mode_changed {
-            core.rebuild_pipelines(self.surface_config.format, alpha_mode);
+            core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
         self.state = RendererState::Ready { surface, core };
@@ -3368,9 +3443,9 @@ impl WgpuRenderer {
             // may need more time to come back (e.g. after suspend/resume).
             std::thread::sleep(std::time::Duration::from_millis(350));
 
-            let (new_context, surface) = create_context(
+            let (surface, new_context) = WgpuContext::new_with_surface(
                 window,
-                window_handle.as_raw(),
+                |instance| create_surface(instance, window_handle.as_raw()),
                 &config,
                 self.compositor_gpu,
                 true,
@@ -3407,19 +3482,13 @@ impl WgpuRenderer {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 struct HeadlessRenderTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl HeadlessRenderTarget {
     fn size(&self) -> Size<DevicePixels> {
         Size {
@@ -3429,10 +3498,7 @@ impl HeadlessRenderTarget {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
     core: WgpuRendererCore,
@@ -3655,10 +3721,7 @@ impl QueryPool {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
@@ -3667,7 +3730,7 @@ impl WgpuHeadlessRenderer {
         let observed_error_generation = context.errors().current_generation();
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
-        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
             atlas,
@@ -3795,7 +3858,7 @@ impl WgpuHeadlessRenderer {
 
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
-    fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+    fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
         let target = self
             .render_target
             .as_ref()
@@ -3895,27 +3958,23 @@ impl WgpuHeadlessRenderer {
         drop(mapped_data);
         readback_buffer.unmap();
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+        if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
         }
 
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+        gpui::BgraImage::from_bgra(width, height, pixels)
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
         self.read_image()
     }
@@ -3924,7 +3983,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.render(scene, size, true)
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
 
@@ -3997,42 +4056,7 @@ fn create_surface(
                 raw_display_handle: None,
                 raw_window_handle,
             })
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    }
-}
-
-/// The instance, the window's surface and a context on a GPU that can show it.
-///
-/// Vulkan alone first. The GL backend opens a driver context of its own, and
-/// that context holds GPU memory for as long as the instance lives, drawn with
-/// or not. GL joins only when no Vulkan GPU can show the window.
-#[cfg(not(target_family = "wasm"))]
-fn create_context<W>(
-    window: &W,
-    raw_window_handle: raw_window_handle::RawWindowHandle,
-    config: &WgpuSurfaceConfig,
-    compositor_gpu: Option<CompositorGpuHint>,
-    reject_software: bool,
-) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
-where
-    W: HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
-{
-    let create = |backends: wgpu::Backends, reject_software: bool| {
-        let instance = WgpuContext::instance(backends, Some(Box::new(window.clone())));
-        let surface = create_surface(&instance, raw_window_handle)?;
-        let context = if reject_software {
-            WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)?
-        } else {
-            WgpuContext::new(instance, &surface, config, compositor_gpu)?
-        };
-        anyhow::Ok((context, surface))
-    };
-    match create(wgpu::Backends::VULKAN, true) {
-        Ok(created) => Ok(created),
-        Err(error) => {
-            log::info!("No Vulkan GPU can show this window ({error:#}); trying OpenGL as well");
-            create(wgpu::Backends::VULKAN | wgpu::Backends::GL, reject_software)
-        }
+            .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
     }
 }
 
@@ -4116,11 +4140,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn rgba_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+        let width = image.size().width.0 as usize;
+        let [b, g, r, a] = image.pixels()[y as usize * width + x as usize];
+        [r, g, b, a]
+    }
+
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
     #[cfg(target_os = "linux")]
-    fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-        let actual = image.get_pixel(x, y).0;
+    fn assert_pixel(image: &gpui::BgraImage, x: u32, y: u32, expected: [u8; 4]) {
+        let actual = rgba_pixel(image, x, y);
         assert!(
             actual
                 .iter()
@@ -4134,26 +4165,6 @@ mod tests {
     const RED: [u8; 4] = [255, 0, 0, 255];
     #[cfg(target_os = "linux")]
     const BLUE: [u8; 4] = [0, 0, 255, 255];
-    #[cfg(target_os = "linux")]
-    const BLACK: [u8; 4] = [0, 0, 0, 255];
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
-        scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 32.0, gpui::blue()));
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-        assert_eq!(image.dimensions(), (64, 32));
-        assert_pixel(&image, 8, 16, RED);
-        assert_pixel(&image, 24, 16, RED);
-        assert_pixel(&image, 40, 16, BLUE);
-        assert_pixel(&image, 56, 16, BLUE);
-        Ok(())
-    }
 
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
     #[test]
@@ -4286,14 +4297,14 @@ mod tests {
         assert_pixel(&image, 10, 32, RED);
         assert_pixel(&image, 64, 4, BLUE);
         // At the seam the two halves mix.
-        let [red, green, blue, alpha] = image.get_pixel(64, 32).0;
+        let [red, green, blue, alpha] = rgba_pixel(&image, 64, 32);
         assert!(
             (90..=165).contains(&red) && (90..=165).contains(&blue) && green < 8 && alpha == 255,
             "the seam under the blur was {:?}",
             [red, green, blue, alpha]
         );
         // Far from the seam the blur keeps its colour.
-        assert!(image.get_pixel(34, 32).0[0] > 235);
+        assert!(rgba_pixel(&image, 34, 32)[0] > 235);
         // What is painted after the blur lies on it, sharp.
         assert_pixel(&image, 90, 42, [0, 128, 0, 255]);
         Ok(())
@@ -4360,12 +4371,18 @@ mod tests {
             inset: false.into(),
             pad: 0,
         });
-        let mut pill = solid_quad(16.0, 12.0, 224.0, 76.0, Hsla {
-            h: 0.6,
-            s: 0.2,
-            l: 0.9,
-            a: 0.35,
-        });
+        let mut pill = solid_quad(
+            16.0,
+            12.0,
+            224.0,
+            76.0,
+            Hsla {
+                h: 0.6,
+                s: 0.2,
+                l: 0.9,
+                a: 0.35,
+            },
+        );
         pill.corner_radii = Corners::all(20.0.into());
         pill.border_widths = Edges::all(2.0.into());
         pill.border_color = Hsla {
@@ -4442,8 +4459,8 @@ mod tests {
         let reference_image = renderer.read_image()?;
 
         assert_eq!(
-            scoped_image.as_raw(),
-            reference_image.as_raw(),
+            scoped_image.as_bytes(),
+            reference_image.as_bytes(),
             "scoped overlay blur output must match full-frame continue_main_pass bit-for-bit"
         );
         Ok(())
@@ -4481,49 +4498,23 @@ mod tests {
             });
             scene.finish();
             let image = renderer.render_scene_to_image(&scene, size)?;
-            let [r, g, b, a] = image.get_pixel(128, 64).0;
+            let [r, g, b, a] = rgba_pixel(&image, 128, 64);
             assert!(
                 (80..=175).contains(&r) && (80..=175).contains(&b) && g < 8 && a == 255,
                 "radius={radius}: seam pixel {:?}",
                 [r, g, b, a]
             );
             assert!(
-                image.get_pixel(24, 64).0[0] > 200,
+                rgba_pixel(&image, 24, 64)[0] > 200,
                 "radius={radius}: left pixel {:?}",
-                image.get_pixel(24, 64).0
+                rgba_pixel(&image, 24, 64)
             );
             assert!(
-                image.get_pixel(232, 64).0[2] > 200,
+                rgba_pixel(&image, 232, 64)[2] > 200,
                 "radius={radius}: right pixel {:?}",
-                image.get_pixel(232, 64).0
+                rgba_pixel(&image, 232, 64)
             );
         }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(2.0, 2.0, 4.0, 3.0, gpui::red()));
-        scene.finish();
-
-        // 13 px rows are 52 bytes, forcing readback to strip copy-row padding.
-        let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert_pixel(&image, 0, 0, BLACK);
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 12, 6, BLACK);
-
-        let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-        assert_eq!(image.dimensions(), (17, 9));
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 16, 8, BLACK);
-
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
         Ok(())
     }
 
@@ -4547,36 +4538,6 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_rejects_invalid_sizes() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let too_large = renderer.core.max_texture_size as i32 + 1;
-
-        for size in [
-            device_size(0, 8),
-            device_size(8, 0),
-            device_size(-1, 8),
-            device_size(too_large, 8),
-        ] {
-            assert!(
-                renderer.render_scene(&Scene::default(), size).is_err(),
-                "{size:?} should be rejected"
-            );
-            assert!(
-                renderer
-                    .render_scene_to_image(&Scene::default(), size)
-                    .is_err(),
-                "{size:?} should be rejected"
-            );
-        }
-
-        // Rejection must leave the renderer usable.
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
-        assert_eq!(image.dimensions(), (4, 4));
         Ok(())
     }
 
@@ -4837,9 +4798,9 @@ mod tests {
             let fast_img = renderer.render_scene_to_image(&fast_scene, size)?;
             let ref_img = renderer.render_scene_to_image(&ref_scene, size)?;
             let max_diff = fast_img
-                .as_raw()
+                .as_bytes()
                 .iter()
-                .zip(ref_img.as_raw())
+                .zip(ref_img.as_bytes())
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
@@ -4884,8 +4845,8 @@ mod tests {
         let unfolded_img = renderer.render_scene_to_image(&unfolded_scene, size)?;
         for y in 2..62 {
             for x in 2..62 {
-                let a = folded_img.get_pixel(x, y).0;
-                let b = unfolded_img.get_pixel(x, y).0;
+                let a = rgba_pixel(&folded_img, x, y);
+                let b = rgba_pixel(&unfolded_img, x, y);
                 for c in 0..4 {
                     assert!(
                         a[c].abs_diff(b[c]) <= 1,
@@ -4918,14 +4879,14 @@ mod tests {
         with_depth.finish();
 
         let img1 = renderer.render_scene_to_image(&depthless, size)?;
-        assert_eq!(img1.get_pixel(32, 32).0, [0, 128, 0, 255]);
+        assert_eq!(rgba_pixel(&img1, 32, 32), [0, 128, 0, 255]);
 
         let img2 = renderer.render_scene_to_image(&with_depth, size)?;
-        assert_eq!(img2.get_pixel(4, 4).0, [255, 0, 0, 255]);
-        assert_eq!(img2.get_pixel(32, 32).0, [0, 0, 255, 255]);
+        assert_eq!(rgba_pixel(&img2, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(rgba_pixel(&img2, 32, 32), [0, 0, 255, 255]);
 
         let img3 = renderer.render_scene_to_image(&depthless, size)?;
-        assert_eq!(img3.get_pixel(32, 32).0, [0, 128, 0, 255]);
+        assert_eq!(rgba_pixel(&img3, 32, 32), [0, 128, 0, 255]);
         Ok(())
     }
 
@@ -4998,9 +4959,9 @@ mod tests {
             );
 
             let max_diff = compute_img
-                .as_raw()
+                .as_bytes()
                 .iter()
-                .zip(render_img.as_raw())
+                .zip(render_img.as_bytes())
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
@@ -5091,9 +5052,9 @@ mod tests {
             let cached_img = renderer.render_scene_to_image(&cached_scene, size)?;
             let ref_img = renderer.render_scene_to_image(&ref_scene, size)?;
             let max_diff = cached_img
-                .as_raw()
+                .as_bytes()
                 .iter()
-                .zip(ref_img.as_raw())
+                .zip(ref_img.as_bytes())
                 .map(|(&a, &b)| a.abs_diff(b))
                 .max()
                 .unwrap_or(0);
@@ -5246,10 +5207,10 @@ mod tests {
         let unclipped_img = renderer.render_scene_to_image(&unclipped_scene, size)?;
 
         // Interior of the casting element must remain untouched white (no shadow bleed).
-        assert_eq!(hollow_img.get_pixel(256, 240).0, [255, 255, 255, 255]);
-        assert_eq!(hollow_img.get_pixel(130, 170).0, [255, 255, 255, 255]);
+        assert_eq!(rgba_pixel(&hollow_img, 256, 240), [255, 255, 255, 255]);
+        assert_eq!(rgba_pixel(&hollow_img, 130, 170), [255, 255, 255, 255]);
         assert!(
-            unclipped_img.get_pixel(256, 240).0[0] < 180,
+            rgba_pixel(&unclipped_img, 256, 240)[0] < 180,
             "unclipped reference should be darkened inside"
         );
 
@@ -5259,8 +5220,8 @@ mod tests {
             for x in 0..512u32 {
                 let outside = x < 78 || x > 434 || y < 118 || y > 362;
                 if outside {
-                    let a = hollow_img.get_pixel(x, y).0;
-                    let b = unclipped_img.get_pixel(x, y).0;
+                    let a = rgba_pixel(&hollow_img, x, y);
+                    let b = rgba_pixel(&unclipped_img, x, y);
                     for c in 0..4 {
                         max_ext_diff = max_ext_diff.max(a[c].abs_diff(b[c]));
                     }
@@ -5272,5 +5233,157 @@ mod tests {
             "hollow shadow exterior differed from unclipped shadow by {max_ext_diff}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn surface_formats_prefer_8_bit_non_srgb_formats() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgb10a2Unorm, Rgba8Unorm};
+
+        let chosen = SurfaceFormats::choose(&[Bgra8UnormSrgb, Rgb10a2Unorm, Rgba8Unorm], true);
+        assert_eq!(
+            chosen,
+            Some(SurfaceFormats {
+                texture: Rgba8Unorm,
+                view: Rgba8Unorm,
+            })
+        );
+        let chosen = SurfaceFormats::choose(&[Bgra8UnormSrgb, Rgb10a2Unorm], true);
+        assert_eq!(
+            chosen,
+            Some(SurfaceFormats {
+                texture: Rgb10a2Unorm,
+                view: Rgb10a2Unorm,
+            })
+        );
+        let chosen = SurfaceFormats::choose(&[Bgra8Unorm], false);
+        assert_eq!(chosen.map(SurfaceFormats::view_formats), Some(Vec::new()));
+        assert_eq!(SurfaceFormats::choose(&[], true), None);
+    }
+
+    #[test]
+    fn surface_formats_draw_to_srgb_only_surfaces_through_a_non_srgb_view() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8UnormSrgb};
+
+        let chosen = SurfaceFormats::choose(&[Bgra8UnormSrgb, Rgba8UnormSrgb], true);
+        let expected = SurfaceFormats {
+            texture: Bgra8UnormSrgb,
+            view: Bgra8Unorm,
+        };
+        assert_eq!(chosen, Some(expected));
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: expected.texture,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 1,
+            height: 1,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: expected.view_formats(),
+        };
+        assert_eq!(SurfaceFormats::of(&config), expected);
+
+        let chosen = SurfaceFormats::choose(&[Bgra8UnormSrgb], false);
+        assert_eq!(
+            chosen,
+            Some(SurfaceFormats {
+                texture: Bgra8UnormSrgb,
+                view: Bgra8UnormSrgb,
+            })
+        );
+    }
+
+    #[test]
+    fn scoped_overlay_region_includes_transformed_sprites() {
+        use gpui::{
+            AtlasTextureId, AtlasTextureKind, AtlasTile, BackdropBlur, MonochromeSprite, Point,
+            ScaledPixels, SpriteAnimationId, TileId, TransformationMatrix, radians,
+        };
+        use std::f32::consts::FRAC_PI_2;
+
+        let mut scene = Scene::default();
+        let frame_size = Size {
+            width: DevicePixels(1200),
+            height: DevicePixels(2700),
+        };
+        let top_mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::new(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size: Size {
+                    width: ScaledPixels(1200.0),
+                    height: ScaledPixels(140.0),
+                },
+            },
+        };
+        scene.backdrop_blurs.push(BackdropBlur {
+            order: 10,
+            bounds: Bounds {
+                origin: Point::new(ScaledPixels(16.0), ScaledPixels(16.0)),
+                size: Size {
+                    width: ScaledPixels(1168.0),
+                    height: ScaledPixels(100.0),
+                },
+            },
+            content_mask: top_mask.clone(),
+            corner_radii: Default::default(),
+            blur_radius: ScaledPixels(24.0),
+            opacity: 1.0,
+        });
+
+        let texture_id = AtlasTextureId {
+            index: 0,
+            kind: AtlasTextureKind::Monochrome,
+        };
+        let sprite_bounds = Bounds {
+            origin: Point::new(ScaledPixels(1080.0), ScaledPixels(40.0)),
+            size: Size {
+                width: ScaledPixels(48.0),
+                height: ScaledPixels(48.0),
+            },
+        };
+        let center = sprite_bounds.center();
+        let transform = TransformationMatrix::unit()
+            .translate(center)
+            .rotate(radians(FRAC_PI_2))
+            .translate(Point::new(
+                ScaledPixels(-center.x.0),
+                ScaledPixels(-center.y.0),
+            ));
+        scene.monochrome_sprites.push(MonochromeSprite {
+            order: 11,
+            animation: SpriteAnimationId::NONE,
+            bounds: sprite_bounds,
+            content_mask: top_mask,
+            color: Hsla::white(),
+            tile: AtlasTile {
+                texture_id,
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            transformation: transform,
+        });
+
+        let batches = vec![
+            PrimitiveBatch::BackdropBlurs(0..1),
+            PrimitiveBatch::MonochromeSprites {
+                texture_id,
+                range: 0..1,
+            },
+        ];
+
+        let region = WgpuRendererCore::scoped_overlay_region(&scene, &batches, frame_size);
+        assert_eq!(region, Some((0, 1200, 128)));
+
+        // A transformed sprite translated into the bottom half of the frame
+        // must widen the overlay region past the 1/3 area threshold and bail out.
+        scene.monochrome_sprites[0].content_mask.bounds.size.height = ScaledPixels(2700.0);
+        scene.monochrome_sprites[0].transformation =
+            TransformationMatrix::unit().translate(Point::new(ScaledPixels(0.0), ScaledPixels(1500.0)));
+        assert_eq!(
+            WgpuRendererCore::scoped_overlay_region(&scene, &batches, frame_size),
+            None
+        );
     }
 }

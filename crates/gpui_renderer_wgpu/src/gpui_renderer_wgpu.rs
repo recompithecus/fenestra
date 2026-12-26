@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod cosmic_text_system;
 mod external_texture;
 mod shader_modules;
@@ -10,9 +12,6 @@ pub use external_texture::{remove_external_texture, set_external_texture, shared
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use wgpu_renderer::WgpuHeadlessRenderer;
 pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};

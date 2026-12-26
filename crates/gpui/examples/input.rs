@@ -28,13 +28,15 @@ actions!(
         SelectAll,
         Home,
         End,
-        ShowCharacterPalette,
         Paste,
         Cut,
         Copy,
         Quit,
     ]
 );
+
+#[cfg(target_os = "macos")]
+actions!(text_input, [ShowCharacterPalette]);
 
 struct TextInput {
     focus_handle: FocusHandle,
@@ -141,6 +143,7 @@ impl TextInput {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
@@ -638,7 +641,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let input = div()
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
@@ -651,8 +654,10 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::end));
+        #[cfg(target_os = "macos")]
+        let input = input.on_action(cx.listener(Self::show_character_palette));
+        input
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -767,6 +772,7 @@ fn run_example() {
             KeyBinding::new("cmd-x", Cut, None),
             KeyBinding::new("home", Home, None),
             KeyBinding::new("end", End, None),
+            #[cfg(target_os = "macos")]
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         ]);
 
@@ -902,13 +908,13 @@ mod tests {
 
     #[gpui::test]
     fn long_single_line_selection_uses_one_geometry_fragment(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| input("", cx));
-        view.update(cx, |input, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("", cx));
+        view.update(&mut cx, |input, cx| {
             input.content = "a".repeat(10_000).into();
             cx.notify();
         });
-        cx.run_until_parked();
-        view.update_in(cx, |input, window, cx| {
+        cx.run_frame();
+        view.update_in(&mut cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let rectangles = input.selection_bounds_for_range(0..10_000, bounds, window, cx);
             assert_eq!(rectangles.len(), 1);

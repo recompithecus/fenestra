@@ -3,12 +3,13 @@ mod clipboard;
 mod cursor;
 mod denial_insets;
 mod display;
+mod drag_icon;
 mod popup;
 mod serial;
 mod window;
 
 /// Contains Types for configuring layer_shell surfaces.
-pub mod layer_shell;
+mod layer_shell;
 
 pub(crate) use client::*;
 
